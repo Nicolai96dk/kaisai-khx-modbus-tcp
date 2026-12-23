@@ -4,7 +4,7 @@ from homeassistant.const import Platform
 
 DOMAIN = "kaisai_khx"
 NAME = "Kaisai KHX Modbus TCP"
-VERSION = "0.7.5"
+VERSION = "0.8.0"
 PLATFORMS = [
     Platform.BUTTON,
     Platform.CLIMATE,

@@ -1,231 +1,151 @@
-"""Bounded passive learning for KAISAI KHX heat-curve control."""
+"""Conservative passive tuning of the shared heat-curve settings."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from itertools import pairwise
-from math import floor, isfinite
-from typing import Any, Final, Literal
+from math import isfinite, sqrt
+from statistics import mean
+from typing import Any, Final
+
+from .heat_curve import INDOOR_FACTOR_MAX, HeatCurveMode, HeatCurveSetting, HeatCurveSettings, valid_temperature
 
 ADAPTIVE_STORAGE_VERSION: Final = 1
-ADAPTIVE_CORRECTION_LIMIT: Final = 3.0
-ADAPTIVE_BUCKET_WIDTH: Final = 5.0
-ADAPTIVE_SAMPLE_INTERVAL: Final = timedelta(minutes=15)
-ADAPTIVE_CONTINUITY_MAX_GAP: Final = timedelta(minutes=30)
-ADAPTIVE_UPDATE_INTERVAL: Final = timedelta(hours=1)
-ADAPTIVE_SAMPLE_TOLERANCE: Final = timedelta(minutes=30)
-ADAPTIVE_HISTORY_RETENTION: Final = timedelta(hours=36)
-ADAPTIVE_LEARNING_RATE: Final = 0.2
-ADAPTIVE_MAX_UPDATE_STEP: Final = 0.25
-ADAPTIVE_ERROR_DEADBAND: Final = 0.1
-ADAPTIVE_FULL_CONFIDENCE_UPDATES: Final = 12
-ADAPTIVE_MAX_STORED_SAMPLES: Final = 160
+SAMPLE_INTERVAL: Final = timedelta(minutes=15)
+MAX_GAP: Final = timedelta(minutes=30)
+OBSERVATION_WINDOW: Final = timedelta(hours=72)
+MIN_OBSERVATION: Final = timedelta(hours=48)
+STARTING_POINT_STEP: Final = 0.5
+CURVE_STEP: Final = 0.01
+HORIZON_STEP: Final = 1
+INDOOR_FACTOR_STEP: Final = 0.1
+MIN_OUTDOOR_SPAN: Final = 5.0
+MIN_SLOPE_CORRELATION: Final = 0.55
+MIN_ERROR_SLOPE: Final = 0.05
+MIN_DELAYED_PAIRS: Final = 24
+MIN_RESPONSE_HOURLY_SAMPLES: Final = 48
+MIN_RESPONSE_PAIRS: Final = 18
+MIN_RESPONSE_TRANSITIONS: Final = 6
+MIN_WATER_CHANGE: Final = 0.5
+MIN_WATER_SPAN: Final = 1.0
+MAX_RESPONSE_AMBIENT_SPAN: Final = 1.0
+MIN_RESPONSE_CORRELATION: Final = 0.65
+MIN_RESPONSE_CORRELATION_MARGIN: Final = 0.1
+MIN_HORIZON_DIFFERENCE: Final = 2
+MIN_GAIN_DIFFERENCE: Final = 0.2
+RESPONSE_GAIN_TARGET: Final = 0.5
 
-type AdaptiveLearningPhase = Literal["observing", "blending", "active", "paused"]
+
+def evidence_rules() -> dict[str, float | int]:
+    """Read-only thresholds for the evidence diagnostic sensor."""
+    return {
+        "minimum_delayed_pairs": MIN_DELAYED_PAIRS,
+        "minimum_outdoor_span_c": MIN_OUTDOOR_SPAN,
+        "minimum_slope_correlation": MIN_SLOPE_CORRELATION,
+        "minimum_room_error_slope": MIN_ERROR_SLOPE,
+        "minimum_response_hourly_samples": MIN_RESPONSE_HOURLY_SAMPLES,
+        "minimum_response_pairs": MIN_RESPONSE_PAIRS,
+        "minimum_water_transitions": MIN_RESPONSE_TRANSITIONS,
+        "minimum_water_change_c": MIN_WATER_CHANGE,
+        "minimum_water_span_c": MIN_WATER_SPAN,
+        "maximum_ambient_span_c": MAX_RESPONSE_AMBIENT_SPAN,
+        "minimum_response_correlation": MIN_RESPONSE_CORRELATION,
+        "minimum_response_correlation_margin": MIN_RESPONSE_CORRELATION_MARGIN,
+        "minimum_horizon_difference_hours": MIN_HORIZON_DIFFERENCE,
+        "minimum_gain_difference": MIN_GAIN_DIFFERENCE,
+        "response_gain_target": RESPONSE_GAIN_TARGET,
+    }
 
 
 def adaptive_storage_key(entry_id: str) -> str:
-    """Return the per-config-entry adaptive-learning storage key."""
     return f"kaisai_khx.adaptive_learning.{entry_id}"
 
 
-def _finite_number(value: Any) -> float | None:
-    """Return a finite float without accepting booleans."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    numeric = float(value)
-    return numeric if isfinite(numeric) else None
-
-
-def _parse_timestamp(value: Any) -> datetime | None:
-    """Parse a timezone-aware ISO timestamp."""
-    if not isinstance(value, str):
-        return None
-    try:
-        timestamp = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return timestamp if timestamp.tzinfo is not None else None
-
-
-def _clamp(value: float, minimum: float, maximum: float) -> float:
-    return min(max(value, minimum), maximum)
-
-
-def _bucket_center(ambient_temperature: float) -> float:
-    """Return the centre of a stable five-degree ambient bucket."""
-    return floor(ambient_temperature / ADAPTIVE_BUCKET_WIDTH) * ADAPTIVE_BUCKET_WIDTH + (ADAPTIVE_BUCKET_WIDTH / 2)
-
-
-def _bucket_key(center: float) -> str:
-    return f"{center:.1f}"
-
-
 @dataclass(frozen=True, slots=True)
-class AdaptiveBucket:
-    """One learned correction for an ambient-temperature range."""
-
-    correction: float = 0.0
-    updates: int = 0
-
-    @classmethod
-    def from_dict(cls, stored: Any) -> AdaptiveBucket | None:
-        if not isinstance(stored, dict):
-            return None
-        correction = _finite_number(stored.get("correction"))
-        updates = stored.get("updates")
-        if correction is None or isinstance(updates, bool) or not isinstance(updates, int) or updates < 0:
-            return None
-        return cls(
-            correction=round(
-                _clamp(correction, -ADAPTIVE_CORRECTION_LIMIT, ADAPTIVE_CORRECTION_LIMIT),
-                3,
-            ),
-            updates=updates,
-        )
-
-    def as_dict(self) -> dict[str, float | int]:
-        return {"correction": self.correction, "updates": self.updates}
+class Observation:
+    time: datetime
+    ambient: float
+    indoor: float
+    water: float
 
 
-@dataclass(frozen=True, slots=True)
-class AdaptiveSample:
-    """Minimal delayed-response sample; no indoor history is persisted."""
-
-    timestamp: datetime
-    effective_ambient: float
-    indoor_target: float
-
-    @classmethod
-    def from_dict(cls, stored: Any) -> AdaptiveSample | None:
-        if not isinstance(stored, dict):
-            return None
-        timestamp = _parse_timestamp(stored.get("timestamp"))
-        ambient = _finite_number(stored.get("effective_ambient"))
-        indoor_target = _finite_number(stored.get("indoor_target"))
-        if timestamp is None or ambient is None or indoor_target is None:
-            return None
-        return cls(timestamp, ambient, indoor_target)
-
-    def as_dict(self) -> dict[str, str | float]:
-        return {
-            "timestamp": self.timestamp.isoformat(),
-            "effective_ambient": round(self.effective_ambient, 2),
-            "indoor_target": round(self.indoor_target, 2),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class AdaptiveEstimate:
-    """Current learned correction and confidence."""
-
-    correction: float
-    confidence: int
-    phase: AdaptiveLearningPhase
+def _regression(xs: list[float], ys: list[float]) -> tuple[float, float]:
+    """Return slope and Pearson correlation, or zero for constant inputs."""
+    x0, y0 = mean(xs), mean(ys)
+    xx = sum((x - x0) ** 2 for x in xs)
+    yy = sum((y - y0) ** 2 for y in ys)
+    xy = sum((x - x0) * (y - y0) for x, y in zip(xs, ys, strict=True))
+    return (xy / xx, xy / sqrt(xx * yy)) if xx > 0 and yy > 0 else (0.0, 0.0)
 
 
 @dataclass(slots=True)
 class AdaptiveLearningModel:
-    """Passively learn a bounded correction to the existing heat curve."""
+    """Observe naturally occurring changes; never inject experimental setpoints."""
 
-    buckets: dict[str, AdaptiveBucket] = field(default_factory=dict)
-    samples: list[AdaptiveSample] = field(default_factory=list)
+    samples: list[Observation] = field(default_factory=list)
     total_samples: int = 0
     learning_updates: int = 0
-    last_sample_time: datetime | None = None
     last_update_time: datetime | None = None
     last_room_error: float | None = None
-    last_adjustment: float | None = None
+    room_error_slope: float | None = None
+    room_error_correlation: float | None = None
+    estimated_response_hours: int | None = None
+    estimated_response_gain: float | None = None
+    last_adjustment: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, stored: dict[str, Any] | None) -> AdaptiveLearningModel:
-        """Load and sanitize persistent learning state."""
-        if not isinstance(stored, dict):
+        # Legacy bucket corrections are deliberately not imported. They cannot
+        # be converted uniquely into a single curve. Existing sliders survive.
+        if not isinstance(stored, dict) or stored.get("model") != "shared_parameters":
             return cls()
-
-        buckets: dict[str, AdaptiveBucket] = {}
-        raw_buckets = stored.get("buckets")
-        if isinstance(raw_buckets, dict):
-            for key, value in raw_buckets.items():
-                try:
-                    center = float(key)
-                except (TypeError, ValueError):
-                    continue
-                bucket = AdaptiveBucket.from_dict(value)
-                if isfinite(center) and bucket is not None:
-                    buckets[_bucket_key(center)] = bucket
-
-        samples: list[AdaptiveSample] = []
-        raw_samples = stored.get("samples")
-        if isinstance(raw_samples, list):
-            samples = [
-                sample
-                for value in raw_samples[-ADAPTIVE_MAX_STORED_SAMPLES:]
-                if (sample := AdaptiveSample.from_dict(value)) is not None
-            ]
-            samples.sort(key=lambda sample: sample.timestamp)
-
-        total_samples = stored.get("total_samples", len(samples))
-        learning_updates = stored.get("learning_updates", sum(bucket.updates for bucket in buckets.values()))
-        if isinstance(total_samples, bool) or not isinstance(total_samples, int) or total_samples < len(samples):
-            total_samples = len(samples)
-        if isinstance(learning_updates, bool) or not isinstance(learning_updates, int) or learning_updates < 0:
-            learning_updates = sum(bucket.updates for bucket in buckets.values())
-
-        return cls(
-            buckets=buckets,
-            samples=samples,
-            total_samples=total_samples,
-            learning_updates=learning_updates,
-            last_sample_time=_parse_timestamp(stored.get("last_sample_time")),
-            last_update_time=_parse_timestamp(stored.get("last_update_time")),
-            last_room_error=_finite_number(stored.get("last_room_error")),
-            last_adjustment=_finite_number(stored.get("last_adjustment")),
-        )
+        model = cls()
+        for key in ("total_samples", "learning_updates"):
+            value = stored.get(key)
+            if type(value) is int and value >= 0:
+                setattr(model, key, value)
+        try:
+            timestamp = datetime.fromisoformat(stored["last_update_time"])
+            if timestamp.tzinfo is not None:
+                model.last_update_time = timestamp
+        except (KeyError, TypeError, ValueError):
+            pass
+        model.last_room_error = valid_temperature(stored.get("last_room_error"))
+        adjustment = stored.get("last_adjustment")
+        if (
+            isinstance(adjustment, dict)
+            and adjustment.get("parameter")
+            in ("starting_point", "curve", "prediction_horizon", "indoor_compensation_factor")
+            and all(valid_temperature(adjustment.get(k)) is not None for k in ("old", "new"))
+        ):
+            model.last_adjustment = adjustment
+        return model
 
     def as_dict(self) -> dict[str, Any]:
-        """Return JSON-serializable learning state."""
         return {
-            "buckets": {key: bucket.as_dict() for key, bucket in sorted(self.buckets.items())},
-            "samples": [sample.as_dict() for sample in self.samples[-ADAPTIVE_MAX_STORED_SAMPLES:]],
+            "model": "shared_parameters",
             "total_samples": self.total_samples,
             "learning_updates": self.learning_updates,
-            "last_sample_time": self.last_sample_time.isoformat() if self.last_sample_time else None,
             "last_update_time": self.last_update_time.isoformat() if self.last_update_time else None,
             "last_room_error": self.last_room_error,
             "last_adjustment": self.last_adjustment,
         }
 
-    def estimate(self, ambient_temperature: float) -> AdaptiveEstimate:
-        """Return a smoothly weighted estimate from nearby learned buckets."""
-        ambient = _finite_number(ambient_temperature)
-        if ambient is None:
-            return AdaptiveEstimate(0.0, 0, "observing")
+    def diagnostics(self) -> dict[str, Any]:
+        return {**self.as_dict(), "retained_sample_count": len(self.samples), "evidence_rules": evidence_rules()}
 
-        weighted_correction = 0.0
-        weighted_updates = 0.0
-        total_weight = 0.0
-        for key, bucket in self.buckets.items():
-            center = float(key)
-            distance = abs(center - ambient)
-            weight = max(0.0, 1.0 - distance / (ADAPTIVE_BUCKET_WIDTH * 2))
-            if weight == 0:
-                continue
-            weighted_correction += bucket.correction * weight
-            weighted_updates += bucket.updates * weight
-            total_weight += weight
-        if total_weight == 0:
-            return AdaptiveEstimate(0.0, 0, "observing")
+    def pause(self) -> None:
+        """Invalidate the observation window across gaps or setting changes."""
+        self.samples.clear()
+        self.room_error_slope = None
+        self.room_error_correlation = None
+        self.estimated_response_hours = None
+        self.estimated_response_gain = None
 
-        correction = _clamp(
-            weighted_correction / total_weight,
-            -ADAPTIVE_CORRECTION_LIMIT,
-            ADAPTIVE_CORRECTION_LIMIT,
-        )
-        confidence = round(min(1.0, (weighted_updates / total_weight) / ADAPTIVE_FULL_CONFIDENCE_UPDATES) * 100)
-        phase: AdaptiveLearningPhase = "active" if confidence >= 100 else "blending"
-        return AdaptiveEstimate(round(correction, 2), confidence, phase)
+    @property
+    def ready(self) -> bool:
+        return bool(self.samples and self.samples[-1].time - self.samples[0].time >= MIN_OBSERVATION)
 
     def observe(
         self,
@@ -233,100 +153,148 @@ class AdaptiveLearningModel:
         now: datetime,
         effective_ambient: float,
         indoor_temperature: float,
-        indoor_target: float,
-        response_hours: int,
-    ) -> bool:
-        """Record one passive observation and perform at most one hourly update."""
+        water_target: float,
+        settings: HeatCurveSettings,
+    ) -> HeatCurveSettings | None:
+        """Return at most one bounded slider adjustment after sustained evidence."""
+        if settings.mode is not HeatCurveMode.ADAPTIVE:
+            self.pause()
+            return None
         if now.tzinfo is None:
-            raise ValueError("Adaptive-learning timestamps must be timezone-aware")
-        ambient = _finite_number(effective_ambient)
-        indoor = _finite_number(indoor_temperature)
-        target = _finite_number(indoor_target)
-        if ambient is None or indoor is None or target is None or response_hours < 1:
-            return False
+            raise ValueError("Observation time must be timezone aware")
+        if any(valid_temperature(v) is None for v in (effective_ambient, indoor_temperature, water_target)):
+            self.pause()
+            return None
+        if not settings.low_limit < water_target < settings.high_limit:
+            self.pause()
+            return None
+        if self.samples:
+            gap = now - self.samples[-1].time
+            if gap < timedelta(0) or gap > MAX_GAP:
+                self.pause()
+            elif gap < SAMPLE_INTERVAL:
+                return None
+        self.samples.append(Observation(now, effective_ambient, indoor_temperature, water_target))
+        self.total_samples += 1
+        self.samples = [s for s in self.samples if now - s.time <= OBSERVATION_WINDOW]
+        if not self.ready:
+            return None
+        if self.last_update_time and now - self.last_update_time < MIN_OBSERVATION:
+            return None
 
-        changed = self._prune_samples(now)
-        reference_time = now - timedelta(hours=response_hours)
-        reference = min(
-            self.samples,
-            key=lambda sample: abs((sample.timestamp - reference_time).total_seconds()),
-            default=None,
-        )
-        update_due = self.last_update_time is None or now - self.last_update_time >= ADAPTIVE_UPDATE_INTERVAL
+        # Relate today's room error to the earlier effective ambient input.
+        # Select hourly observations to avoid overweighting closely spaced data.
+        lag = timedelta(hours=settings.prediction_horizon)
+        pairs = []
+        for sample in self.samples[::4]:
+            reference = min(self.samples, key=lambda s: abs(s.time - (sample.time - lag)))
+            if abs(reference.time - (sample.time - lag)) <= MAX_GAP:
+                pairs.append((reference.ambient, settings.indoor_target - sample.indoor))
+        if len(pairs) < MIN_DELAYED_PAIRS:
+            return None
+        xs, errors = map(list, zip(*pairs, strict=True))
+        error = mean(errors)
+        self.last_room_error = round(error, 2)
+        slope, correlation = _regression(xs, errors)
+        self.room_error_slope = round(slope, 4)
+        self.room_error_correlation = round(correlation, 3)
+        candidates: list[tuple[HeatCurveSetting, float]] = []
+        # A persistent deficit as the weather gets colder calls for a steeper
+        # curve; require a meaningful outdoor span and consistent direction.
         if (
-            update_due
-            and reference is not None
-            and reference.timestamp <= reference_time
-            and abs(reference.timestamp - reference_time) <= ADAPTIVE_SAMPLE_TOLERANCE
-            and self._has_continuous_history(reference.timestamp, now, target)
+            max(xs) - min(xs) >= MIN_OUTDOOR_SPAN
+            and abs(correlation) >= MIN_SLOPE_CORRELATION
+            and abs(slope) >= MIN_ERROR_SLOPE
+            and max(map(abs, errors)) > settings.indoor_temperature_tolerance
         ):
-            room_error = target - indoor
-            adjustment = 0.0
-            if abs(room_error) > ADAPTIVE_ERROR_DEADBAND:
-                adjustment = _clamp(
-                    room_error * ADAPTIVE_LEARNING_RATE,
-                    -ADAPTIVE_MAX_UPDATE_STEP,
-                    ADAPTIVE_MAX_UPDATE_STEP,
+            candidates.append(("curve", round(settings.curve + (-CURVE_STEP if slope > 0 else CURVE_STEP), 2)))
+        # Require both halves of the delayed observation window to agree.
+        middle = len(errors) // 2
+        if abs(error) > settings.indoor_temperature_tolerance and all(
+            e * error > 0 and abs(e) >= settings.indoor_temperature_tolerance / 2
+            for e in (mean(errors[:middle]), mean(errors[middle:]))
+        ):
+            candidates.append(
+                (
+                    "starting_point",
+                    round(settings.starting_point + (STARTING_POINT_STEP if error > 0 else -STARTING_POINT_STEP), 2),
                 )
-            key = _bucket_key(_bucket_center(reference.effective_ambient))
-            previous = self.buckets.get(key, AdaptiveBucket())
-            self.buckets[key] = AdaptiveBucket(
-                correction=round(
-                    _clamp(
-                        previous.correction + adjustment,
-                        -ADAPTIVE_CORRECTION_LIMIT,
-                        ADAPTIVE_CORRECTION_LIMIT,
-                    ),
-                    3,
-                ),
-                updates=previous.updates + 1,
             )
-            self.learning_updates += 1
-            self.last_update_time = now
-            self.last_room_error = round(room_error, 2)
-            self.last_adjustment = round(adjustment, 3)
-            changed = True
 
-        if self.last_sample_time is None or now - self.last_sample_time >= ADAPTIVE_SAMPLE_INTERVAL:
-            self.samples.append(AdaptiveSample(now, ambient, target))
-            self.samples = self.samples[-ADAPTIVE_MAX_STORED_SAMPLES:]
-            self.total_samples += 1
-            self.last_sample_time = now
-            changed = True
-        return changed
+        # Estimate building response only from natural variation. The lag is
+        # a heuristic for the forecast horizon, not an identified physical model.
+        response = self._natural_response()
+        self.estimated_response_hours = response[0] if response is not None else None
+        self.estimated_response_gain = round(response[1], 4) if response is not None else None
+        if response is not None:
+            hours, gain = response
+            if abs(hours - settings.prediction_horizon) >= MIN_HORIZON_DIFFERENCE:
+                direction = HORIZON_STEP if hours > settings.prediction_horizon else -HORIZON_STEP
+                candidates.append(("prediction_horizon", settings.prediction_horizon + direction))
+            if gain > 0 and settings.indoor_compensation_limit > 0:
+                desired = min(INDOOR_FACTOR_MAX, RESPONSE_GAIN_TARGET / gain)
+                if abs(desired - settings.indoor_compensation_factor) >= MIN_GAIN_DIFFERENCE:
+                    direction = (
+                        INDOOR_FACTOR_STEP if desired > settings.indoor_compensation_factor else -INDOOR_FACTOR_STEP
+                    )
+                    candidates.append(
+                        ("indoor_compensation_factor", round(settings.indoor_compensation_factor + direction, 2))
+                    )
 
-    def _prune_samples(self, now: datetime) -> bool:
-        cutoff = now - ADAPTIVE_HISTORY_RETENTION
-        retained = [sample for sample in self.samples if cutoff <= sample.timestamp <= now]
-        if len(retained) == len(self.samples):
-            return False
-        self.samples = retained
-        return True
+        for parameter, value in candidates:
+            try:
+                updated = settings.with_value(parameter, value)
+            except ValueError:
+                continue
+            if updated != settings:
+                return updated
+        return None
 
-    def _has_continuous_history(
-        self,
-        start: datetime,
-        end: datetime,
-        indoor_target: float,
-    ) -> bool:
-        """Require uninterrupted valid observations and a stable room target."""
-        window = [sample for sample in self.samples if start <= sample.timestamp <= end]
-        if not window or any(abs(sample.indoor_target - indoor_target) > ADAPTIVE_ERROR_DEADBAND for sample in window):
-            return False
-        timestamps = [sample.timestamp for sample in window]
-        timestamps.append(end)
-        return all(right - left <= ADAPTIVE_CONTINUITY_MAX_GAP for left, right in pairwise(timestamps))
+    def _natural_response(self) -> tuple[int, float] | None:
+        """Estimate lag and gain from natural water changes in stable weather."""
+        # Indexed lag estimates are only meaningful with regular observations.
+        hourly = self.samples[::4]
+        if len(hourly) < MIN_RESPONSE_HOURLY_SAMPLES or any(
+            not timedelta(minutes=55) <= b.time - a.time <= timedelta(minutes=65) for a, b in pairwise(hourly)
+        ):
+            return None
+        fits = []
+        for lag in range(1, 13):
+            pairs = []
+            for i in range(1, len(hourly) - lag):
+                first, second, later = hourly[i - 1], hourly[i], hourly[i + lag]
+                previous_later = hourly[i + lag - 1]
+                ambient = [sample.ambient for sample in hourly[i - 1 : i + lag + 1]]
+                if max(ambient) - min(ambient) <= MAX_RESPONSE_AMBIENT_SPAN:
+                    # Compare like-for-like hourly changes, not cumulative room
+                    # displacement (which biases the estimate toward long lags).
+                    pairs.append((second.water - first.water, later.indoor - previous_later.indoor))
+            if len(pairs) < MIN_RESPONSE_PAIRS:
+                continue
+            xs, ys = map(list, zip(*pairs, strict=True))
+            if (
+                max(xs) - min(xs) < MIN_WATER_SPAN
+                or sum(abs(x) >= MIN_WATER_CHANGE for x in xs) < MIN_RESPONSE_TRANSITIONS
+            ):
+                continue
+            gain, corr = _regression(xs, ys)
+            if gain > 0 and isfinite(gain):
+                fits.append((corr, lag, gain))
+        if not fits:
+            return None
+        corr, lag, gain = max(fits)
+        competing = [other for other, hours, _ in fits if abs(hours - lag) >= MIN_HORIZON_DIFFERENCE]
+        if corr < MIN_RESPONSE_CORRELATION or (competing and corr - max(competing) < MIN_RESPONSE_CORRELATION_MARGIN):
+            return None
+        return lag, gain
 
-    def diagnostics(self) -> dict[str, Any]:
-        """Return learning metadata without exposing an indoor-temperature history."""
-        return {
-            "bucket_count": len(self.buckets),
-            "buckets": {key: bucket.as_dict() for key, bucket in sorted(self.buckets.items())},
-            "retained_sample_count": len(self.samples),
-            "total_samples": self.total_samples,
-            "learning_updates": self.learning_updates,
-            "last_sample_time": self.last_sample_time,
-            "last_update_time": self.last_update_time,
-            "last_room_error": self.last_room_error,
-            "last_adjustment": self.last_adjustment,
-        }
+    def accept(self, old: HeatCurveSettings, new: HeatCurveSettings, now: datetime) -> None:
+        """Record a committed slider change and wait for a fresh response."""
+        for parameter in ("starting_point", "curve", "prediction_horizon", "indoor_compensation_factor"):
+            before, after = getattr(old, parameter), getattr(new, parameter)
+            if before != after:
+                self.last_adjustment = {"parameter": parameter, "old": before, "new": after}
+                break
+        self.last_update_time = now
+        self.learning_updates += 1
+        self.pause()

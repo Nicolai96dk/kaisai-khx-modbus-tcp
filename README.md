@@ -139,7 +139,10 @@ When heating control is enabled, the device provides persistent configuration en
 - **Heat curve high limit** caps the calculated target (`35 °C` by default, range `10–50 °C`);
 - **Heat curve low limit** sets its floor (`20 °C` by default, range `10–50 °C`);
 - **Prediction horizon** selects `1–12` hours ahead (`8` by default);
-- **Indoor target temperature** selects `15–25 °C` (`21 °C` by default).
+- **Indoor target temperature** selects `15–25 °C` (`21 °C` by default);
+- **Indoor compensation factor** sets the water-target change per degree of room error outside the tolerance (`1.0` by default, range `0–3`);
+- **Indoor compensation limit** caps the magnitude of the room correction (`2 °C` by default, range `0–5 °C`);
+- **Indoor temperature tolerance** sets the room-error deadband (`0.3 °C` by default, range `0–1 °C`).
 
 The calculation is:
 
@@ -149,13 +152,26 @@ heating target = ambient temperature × (ambient temperature curve × -1) + star
 
 The result is constrained by the low and high limits and rounded to the active model profile's heating-target step. The profile's safe target range is also enforced. The low limit cannot be set above the high limit. Settings are stored separately for each configured heat pump and survive Home Assistant restarts.
 
-**Ambient heat curve** uses the KHX ambient sensor directly. **Predictive heat curve** uses the time-weighted average from the current KHX ambient temperature through the selected horizon, based on the selected Home Assistant weather entity's hourly forecast. **Predictive + indoor compensation** adds a deliberately slow room correction of `1 °C` water target per `1 °C` room error, limited to `±2 °C`. **Adaptive learning** uses Predictive + indoor compensation as its baseline and passively learns a persistent correction for nearby outdoor-temperature ranges. The weather entity and optional indoor temperature sensor are selected in Advanced options; both are required for adaptive learning.
+**Ambient heat curve** uses the KHX ambient sensor directly. **Predictive heat curve** uses the time-weighted average from the current KHX ambient temperature through the selected horizon, based on the selected Home Assistant weather entity's hourly forecast. **Predictive + indoor compensation** adds a bounded proportional correction to the room error outside the configurable tolerance. **Adaptive learning** uses exactly that same calculation and automatically tunes the shared sliders. The weather entity and optional indoor temperature sensor are selected in Advanced options; both are required for adaptive learning.
 
-Adaptive learning does not deliberately move the target to test the building. It observes the room response after the configured prediction horizon and updates at most once per hour. Each update can change the learned water-temperature correction by no more than `0.25 °C`, and the total learned correction is limited to `±3 °C`. Nearby five-degree outdoor-temperature ranges are blended to avoid abrupt bucket transitions, and a learned correction is weighted by confidence until enough observations exist. The automatic phases are **Observing** (not enough delayed data), **Blending** (a low-confidence correction is being introduced), **Active** (full confidence for the current temperature range), and **Paused** (the mode or required inputs are inactive).
+| Configuration | Ambient | Predictive | Predictive + indoor | Adaptive | Automatically tuned |
+|---|---|---|---|---|---|
+| Starting point | Yes | Yes | Yes | Yes | Yes |
+| Curve | Yes | Yes | Yes | Yes | Yes |
+| Prediction horizon | | Yes | Yes | Yes | Yes |
+| Indoor compensation factor | | | Yes | Yes | Yes |
+| Indoor target, tolerance and compensation limit | | | Yes | Yes | No |
+| Low and high limit | Yes | Yes | Yes | Yes | No |
 
-The adaptive model is stored separately for each heat pump and survives restarts. Only timestamps, effective outdoor temperatures, indoor targets, and aggregate corrections are retained; an indoor-temperature history is not stored. **Reset adaptive learning** clears learned samples and corrections without changing heat-curve settings or writing anything to Modbus.
+Adaptive learning observes naturally occurring room-temperature responses, rather than deliberately perturbing the heat pump. It samples every 15 minutes, requires at least 48 hours of continuous valid observations and can make at most one adjustment per 48-hour observation window. The maximum single adjustment is 0.5 °C to the starting point, 0.01 to the curve slope, one hour to the prediction horizon, or 0.1 to the indoor compensation factor. Persistent room error and weather-dependent error inform the curve adjustments. Horizon and indoor factor adjustments require sufficiently clear natural changes in water target and room temperature during stable weather; these are conservative response heuristics, not a guaranteed thermal-model identification. With insufficient evidence the parameter stays unchanged.
 
-If an hourly forecast is unavailable, predictive control falls back to the KHX ambient curve. If the indoor sensor is unavailable, indoor compensation is omitted. Adaptive learning pauses and does not apply its learned correction whenever either required source is unavailable, while the existing controller falls back safely. If no usable outdoor temperature remains, control is suspended and no write is sent. The **Heat curve status** sensor exposes the selected and effective modes, explanation, fallback reason, learning phase and confidence, inputs, limits, calculated target, and last write. Separate diagnostic sensors expose the calculated target, effective ambient temperature, forecast temperature, indoor correction, learned correction, confidence, and learning phase.
+All learned changes are persisted as ordinary configuration settings and are visible in slider history. They remain in effect after switching to another mode where relevant. Manual edits invalidate the current observation window; learning resumes from the new values. The user-defined low and high limits, room target, tolerance and compensation limit are never changed by learning. Model-specific safe limits still apply. Learning pauses if the target is bounded by the effective limits, required data is missing, heating is inactive or communication fails.
+
+The **Heat curve status** sensor explains the selected and effective modes, reason for the current decision, whether the target was constrained by a low or high limit, configured input sources, forecast and write errors, last successful write and last adaptive adjustment. Configuration values and measurements are available in their respective Number and Sensor entities rather than duplicated in status attributes. Diagnostic sensors expose indoor temperature input, effective and predicted ambient temperature, indoor correction, calculated target, learning phase, sampling interval, minimum observation period, maximum gap, history window and the four adjustment steps. **Adaptive learning evidence** exposes the current retained observation count and fixed statistical evidence thresholds in its attributes.
+
+On upgrading from the earlier bucket-based implementation, existing slider settings are preserved, but the separate bucket corrections are discarded because they cannot be uniquely converted into a single curve. The previous learned-correction and confidence entities are retired. Observations are kept in memory only, and the persisted learning state records aggregate counts and the last adjustment; a restart begins a fresh observation window. **Reset adaptive learning** clears learning observations and metadata, not the current configuration sliders or the Modbus state.
+
+If an hourly forecast is unavailable, predictive control falls back to the KHX ambient curve. If the indoor sensor is unavailable, indoor compensation is omitted. Adaptive learning pauses while the normal fallback continues. If no usable outdoor temperature remains, control is suspended and no write is sent.
 
 The integration writes the calculated value only when an automatic mode is selected, the heat pump is powered on, and its operating mode is **Heating**. It writes again only when the rounded calculated target differs from the target read from the controller. Manual changes made while an automatic mode is enabled can therefore be replaced on the next update. Selecting **Manual** stops automatic writes and leaves the latest target unchanged.
 

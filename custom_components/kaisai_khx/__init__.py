@@ -128,6 +128,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: KaisaiConfigEntry) -> bo
         entity_registry.async_remove(old_heat_curve_switch)
     if coordinator.efficiency is not None:
         entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, coordinator.async_finish_efficiency))
+    for obsolete in ("learned_correction", "adaptive_learning_confidence"):
+        if entity_id := entity_registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_{obsolete}"):
+            entity_registry.async_remove(entity_id)
     entry.async_on_unload(
         connection.on_connection_lost(lambda: hass.config_entries.async_schedule_reload(entry.entry_id))
     )

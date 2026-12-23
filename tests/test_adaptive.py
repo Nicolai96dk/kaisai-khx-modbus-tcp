@@ -1,190 +1,128 @@
-"""Adaptive heat-curve learning tests."""
+"""Tests for bounded shared-parameter tuning."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
-from custom_components.kaisai_khx.adaptive import (
-    ADAPTIVE_CORRECTION_LIMIT,
-    AdaptiveBucket,
-    AdaptiveLearningModel,
-)
+from custom_components.kaisai_khx.adaptive import AdaptiveLearningModel
+from custom_components.kaisai_khx.heat_curve import HeatCurveMode, HeatCurveSettings
+
+START = datetime(2026, 1, 1, tzinfo=UTC)
+SETTINGS = HeatCurveSettings(mode=HeatCurveMode.ADAPTIVE, prediction_horizon=4)
 
 
-def observe_range(
-    model: AdaptiveLearningModel,
-    *,
-    start: datetime,
-    hours: int,
-    indoor_target: float = 21,
-    final_indoor_temperature: float = 20,
-) -> None:
-    """Feed a continuous 15-minute observation range."""
-    for quarter_hour in range(hours * 4 + 1):
-        model.observe(
-            now=start + timedelta(minutes=quarter_hour * 15),
-            effective_ambient=2,
-            indoor_temperature=(final_indoor_temperature if quarter_hour == hours * 4 else indoor_target),
-            indoor_target=indoor_target,
-            response_hours=hours,
+def observe(model, settings=SETTINGS, *, hours=48, room=20, ambient=2, water=28):
+    result = None
+    for i in range(hours * 4 + 1):
+        result = model.observe(
+            now=START + timedelta(minutes=i * 15),
+            effective_ambient=ambient(i) if callable(ambient) else ambient,
+            indoor_temperature=room(i) if callable(room) else room,
+            water_target=water,
+            settings=settings,
         )
+        if result is not None:
+            break
+    return result
 
 
-def test_new_model_observes_before_applying_a_correction() -> None:
+def test_waits_for_sufficient_observations():
     model = AdaptiveLearningModel()
-    now = datetime(2026, 1, 1, tzinfo=UTC)
-
-    assert model.observe(
-        now=now,
-        effective_ambient=2,
-        indoor_temperature=20,
-        indoor_target=21,
-        response_hours=8,
-    )
-
-    assert model.total_samples == 1
-    assert model.learning_updates == 0
-    assert model.estimate(2).phase == "observing"
-    assert model.estimate(2).correction == 0
+    assert observe(model, hours=47) is None
+    assert not model.ready
 
 
-def test_model_learns_only_from_a_delayed_observation() -> None:
+def test_adjusts_shared_starting_point_and_preserves_user_limits():
     model = AdaptiveLearningModel()
-    start = datetime(2026, 1, 1, tzinfo=UTC)
-    observe_range(model, start=start, hours=8)
-
-    estimate = model.estimate(2)
+    result = observe(model)
+    assert result == replace(SETTINGS, starting_point=30.5)
+    assert result.low_limit == SETTINGS.low_limit
+    assert result.high_limit == SETTINGS.high_limit
+    model.accept(SETTINGS, result, START + timedelta(hours=48))
+    assert not model.samples
     assert model.learning_updates == 1
-    assert estimate.correction == 0.2
-    assert estimate.confidence == 8
-    assert estimate.phase == "blending"
-    assert model.last_room_error == 1
-    assert model.last_adjustment == 0.2
+    assert model.last_adjustment == {"parameter": "starting_point", "old": 30, "new": 30.5}
+    assert replace(result, mode=HeatCurveMode.PREDICTIVE).starting_point == 30.5
 
 
-def test_model_updates_at_most_once_per_hour() -> None:
+def test_warm_room_reduces_starting_point():
+    assert observe(AdaptiveLearningModel(), room=22) == replace(SETTINGS, starting_point=29.5)
+
+
+def test_tolerance_prevents_room_error_tuning():
+    assert observe(AdaptiveLearningModel(), room=20.8) is None
+    settings = replace(SETTINGS, indoor_temperature_tolerance=0.1)
+    assert observe(AdaptiveLearningModel(), settings, room=20.8) == replace(settings, starting_point=30.5)
+
+
+def test_cold_weather_deficit_increases_slope():
+    # Gradually warming outdoor conditions with a smaller room deficit.
+    assert observe(
+        AdaptiveLearningModel(),
+        ambient=lambda i: -5 + i / 16,
+        room=lambda i: 19 + i / 96,
+    ) == replace(SETTINGS, curve=0.41)
+
+
+def test_clamped_target_never_changes_limits():
     model = AdaptiveLearningModel()
-    start = datetime(2026, 1, 1, tzinfo=UTC)
-    observe_range(model, start=start, hours=1, final_indoor_temperature=19)
-    first_correction = model.estimate(2).correction
-
-    model.observe(
-        now=start + timedelta(hours=1, minutes=30),
-        effective_ambient=2,
-        indoor_temperature=19,
-        indoor_target=21,
-        response_hours=1,
-    )
-
-    assert model.learning_updates == 1
-    assert model.estimate(2).correction == first_correction
+    assert observe(model, water=SETTINGS.high_limit) is None
+    assert not model.samples
 
 
-def test_model_reaches_active_phase_after_twelve_local_updates() -> None:
+def test_gap_and_manual_setting_change_discard_old_observations():
     model = AdaptiveLearningModel()
-    start = datetime(2026, 1, 1, tzinfo=UTC)
-    for quarter_hour in range(12 * 4 + 1):
-        model.observe(
-            now=start + timedelta(minutes=quarter_hour * 15),
-            effective_ambient=2,
-            indoor_temperature=20,
-            indoor_target=21,
-            response_hours=1,
-        )
-
-    estimate = model.estimate(2)
-    assert model.learning_updates == 12
-    assert estimate.confidence == 100
-    assert estimate.phase == "active"
+    observe(model, hours=24)
+    model.pause()
+    assert not model.samples
+    assert observe(model, hours=24) is None
 
 
-def test_each_update_and_total_correction_are_safety_bounded() -> None:
-    start = datetime(2026, 1, 1, tzinfo=UTC)
-    model = AdaptiveLearningModel(buckets={"2.5": AdaptiveBucket(correction=2.9, updates=5)})
-    observe_range(model, start=start, hours=1, final_indoor_temperature=10)
-
-    assert model.last_adjustment == 0.25
-    assert model.estimate(2).correction == ADAPTIVE_CORRECTION_LIMIT
+def test_natural_response_can_adjust_horizon(monkeypatch):
+    monkeypatch.setattr(AdaptiveLearningModel, "_natural_response", lambda self: (8, 0.5))
+    assert observe(AdaptiveLearningModel(), room=21) == replace(SETTINGS, prediction_horizon=5)
 
 
-def test_target_change_prevents_misattributed_learning() -> None:
-    model = AdaptiveLearningModel()
-    start = datetime(2026, 1, 1, tzinfo=UTC)
-    model.observe(
-        now=start,
-        effective_ambient=2,
-        indoor_temperature=21,
-        indoor_target=20,
-        response_hours=1,
-    )
-    for quarter_hour in range(1, 5):
-        model.observe(
-            now=start + timedelta(minutes=quarter_hour * 15),
-            effective_ambient=2,
-            indoor_temperature=18 if quarter_hour == 4 else 22,
-            indoor_target=22,
-            response_hours=1,
-        )
+def test_natural_response_can_adjust_compensation_factor(monkeypatch):
+    monkeypatch.setattr(AdaptiveLearningModel, "_natural_response", lambda self: (4, 0.25))
+    assert observe(AdaptiveLearningModel(), room=21) == replace(SETTINGS, indoor_compensation_factor=1.1)
 
+
+def test_legacy_corrections_not_migrated_and_samples_not_persisted():
+    model = AdaptiveLearningModel.from_dict({"buckets": {"2.5": {"correction": 2}}})
     assert model.learning_updates == 0
-    assert model.estimate(2).phase == "observing"
+    result = observe(model)
+    model.accept(SETTINGS, result, START + timedelta(hours=48))
+    loaded = AdaptiveLearningModel.from_dict(model.as_dict())
+    assert not loaded.samples
+    assert loaded.last_adjustment == model.last_adjustment
+    assert loaded.last_update_time == model.last_update_time
+    assert HeatCurveSettings.from_dict(result.as_dict()) == result
 
 
-def test_observation_gap_prevents_misattributed_learning() -> None:
+def test_manual_mode_does_not_optimize():
+    assert observe(AdaptiveLearningModel(), replace(SETTINGS, mode=HeatCurveMode.MANUAL)) is None
+
+
+def test_natural_response_identifies_known_synthetic_delay_and_gain():
+    from random import Random
+
+    from custom_components.kaisai_khx.adaptive import Observation
+
+    random = Random(42)
+    water = [28 + random.choice([-1, 0, 1]) for _ in range(73)]
     model = AdaptiveLearningModel()
-    start = datetime(2026, 1, 1, tzinfo=UTC)
-    model.observe(
-        now=start,
-        effective_ambient=2,
-        indoor_temperature=21,
-        indoor_target=21,
-        response_hours=1,
-    )
-    model.observe(
-        now=start + timedelta(hours=1),
-        effective_ambient=2,
-        indoor_temperature=18,
-        indoor_target=21,
-        response_hours=1,
-    )
-
-    assert model.learning_updates == 0
-    assert model.estimate(2).phase == "observing"
+    for i in range(289):
+        hour = i // 4
+        indoor = 21 + 0.25 * (water[max(0, hour - 6)] - 28)
+        model.samples.append(Observation(START + timedelta(minutes=i * 15), 2, indoor, water[hour]))
+    result = model._natural_response()
+    assert result is not None
+    hours, gain = result
+    assert hours == 6
+    assert abs(gain - 0.25) < 0.001
 
 
-def test_nearby_temperature_buckets_are_blended() -> None:
-    model = AdaptiveLearningModel(
-        buckets={
-            "-2.5": AdaptiveBucket(correction=1, updates=12),
-            "2.5": AdaptiveBucket(correction=0, updates=12),
-        }
-    )
-
-    estimate = model.estimate(0)
-
-    assert estimate.correction == 0.5
-    assert estimate.confidence == 100
-    assert estimate.phase == "active"
-
-
-def test_persistent_state_is_sanitized_and_omits_indoor_history() -> None:
-    now = datetime(2026, 1, 1, tzinfo=UTC)
-    model = AdaptiveLearningModel.from_dict(
-        {
-            "buckets": {
-                "2.5": {"correction": 99, "updates": 2},
-                "invalid": {"correction": 1, "updates": 2},
-            },
-            "samples": [
-                {
-                    "timestamp": now.isoformat(),
-                    "effective_ambient": 2,
-                    "indoor_target": 21,
-                    "indoor_temperature": 20,
-                }
-            ],
-        }
-    )
-
-    stored = model.as_dict()
-    assert model.estimate(2).correction == ADAPTIVE_CORRECTION_LIMIT
-    assert len(stored["samples"]) == 1
-    assert "indoor_temperature" not in stored["samples"][0]
+def test_natural_response_rejects_flat_water_target():
+    model = AdaptiveLearningModel()
+    observe(model, hours=72, room=21)
+    assert model._natural_response() is None

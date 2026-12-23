@@ -15,7 +15,9 @@
       "profile": {
         "title": "Choose your model",
         "description": "Select the exact KAISAI KHX model.",
-        "data": {"profile": "Model"}
+        "data": {
+          "profile": "Model"
+        }
       },
       "features": {
         "title": "Choose features",
@@ -151,15 +153,25 @@
     }
   },
   "entity": {
-    "climate": {"climate": {"name": "Climate"}},
+    "climate": {
+      "climate": {
+        "name": "Climate"
+      }
+    },
     "switch": {
-      "power": {"name": "Power"}
+      "power": {
+        "name": "Power"
+      }
     },
     "button": {
-      "reset_adaptive_learning": {"name": "Reset adaptive learning"}
+      "reset_adaptive_learning": {
+        "name": "Reset adaptive learning"
+      }
     },
     "select": {
-      "operating_mode": {"name": "Operating mode"},
+      "operating_mode": {
+        "name": "Operating mode"
+      },
       "heat_curve_mode": {
         "name": "Heat curve mode",
         "state": {
@@ -172,21 +184,58 @@
       }
     },
     "number": {
-      "dhw_target_temperature": {"name": "Domestic hot water target temperature"},
-      "heat_curve_starting_point": {"name": "Ambient temperature starting point"},
-      "heat_curve_curve": {"name": "Ambient temperature curve"},
-      "heat_curve_high_limit": {"name": "Heat curve high limit"},
-      "heat_curve_low_limit": {"name": "Heat curve low limit"},
-      "prediction_horizon": {"name": "Prediction horizon"},
-      "indoor_target_temperature": {"name": "Indoor target temperature"}
+      "dhw_target_temperature": {
+        "name": "Domestic hot water target temperature"
+      },
+      "heat_curve_starting_point": {
+        "name": "Ambient temperature starting point"
+      },
+      "heat_curve_curve": {
+        "name": "Ambient temperature curve"
+      },
+      "heat_curve_high_limit": {
+        "name": "Heat curve high limit"
+      },
+      "heat_curve_low_limit": {
+        "name": "Heat curve low limit"
+      },
+      "prediction_horizon": {
+        "name": "Prediction horizon"
+      },
+      "indoor_target_temperature": {
+        "name": "Indoor target temperature"
+      },
+      "indoor_compensation_factor": {
+        "name": "Indoor compensation factor"
+      },
+      "indoor_compensation_limit": {
+        "name": "Indoor compensation limit"
+      },
+      "indoor_temperature_tolerance": {
+        "name": "Indoor temperature tolerance"
+      }
     },
-    "binary_sensor": {"fault": {"name": "Fault"}},
+    "binary_sensor": {
+      "fault": {
+        "name": "Fault"
+      }
+    },
     "sensor": {
-      "water_inlet_temperature": {"name": "Water inlet temperature"},
-      "water_outlet_temperature": {"name": "Water outlet temperature"},
-      "water_tank_temperature": {"name": "Water tank temperature"},
-      "ambient_temperature": {"name": "Ambient temperature"},
-      "compressor_frequency": {"name": "Compressor frequency"},
+      "water_inlet_temperature": {
+        "name": "Water inlet temperature"
+      },
+      "water_outlet_temperature": {
+        "name": "Water outlet temperature"
+      },
+      "water_tank_temperature": {
+        "name": "Water tank temperature"
+      },
+      "ambient_temperature": {
+        "name": "Ambient temperature"
+      },
+      "compressor_frequency": {
+        "name": "Compressor frequency"
+      },
       "operation_status": {
         "name": "Operating status",
         "state": {
@@ -197,17 +246,48 @@
           "hot_water": "Hot water"
         }
       },
-      "calculated_temperature": {"name": "Calculated current temperature"},
-      "compensated_temperature": {"name": "Compensated current temperature"},
-      "fan_1_speed": {"name": "Fan 1 speed"},
-      "fan_2_speed": {"name": "Fan 2 speed"},
-      "maximum_water_outlet_temperature": {"name": "Maximum configured water outlet temperature"},
-      "active_fault": {"name": "Active fault"},
-      "unit_id": {"name": "Unit ID"},
-      "active_profile": {"name": "Active profile"},
-      "last_successful_update": {"name": "Last successful update"},
-      "failed_poll_count": {"name": "Failed poll count"},
-      "target_temperature": {"name": "Target temperature"},
+      "calculated_temperature": {
+        "name": "Calculated current temperature"
+      },
+      "compensated_temperature": {
+        "name": "Compensated current temperature"
+      },
+      "fan_1_speed": {
+        "name": "Fan 1 speed"
+      },
+      "fan_2_speed": {
+        "name": "Fan 2 speed"
+      },
+      "maximum_water_outlet_temperature": {
+        "name": "Maximum configured water outlet temperature"
+      },
+      "active_fault": {
+        "name": "Active fault"
+      },
+      "unit_id": {
+        "name": "Unit ID"
+      },
+      "active_profile": {
+        "name": "Active profile"
+      },
+      "last_successful_update": {
+        "name": "Last successful update"
+      },
+      "failed_poll_count": {
+        "name": "Failed poll count"
+      },
+      "target_temperature": {
+        "name": "Target temperature"
+      },
+      "estimated_cop": {
+        "name": "COP"
+      },
+      "estimated_spf": {
+        "name": "SCOP"
+      },
+      "estimated_heat_output": {
+        "name": "Heat output"
+      },
       "heat_curve_status": {
         "name": "Heat curve status",
         "state": {
@@ -219,24 +299,71 @@
           "write_error": "Write error"
         }
       },
-      "calculated_heating_target": {"name": "Calculated heating target"},
-      "effective_ambient_temperature": {"name": "Effective ambient temperature"},
-      "forecast_temperature": {"name": "Forecast temperature"},
-      "indoor_correction": {"name": "Indoor correction"},
-      "learned_correction": {"name": "Learned correction"},
-      "adaptive_learning_confidence": {"name": "Adaptive learning confidence"},
+      "calculated_heating_target": {
+        "name": "Calculated heating target"
+      },
+      "effective_ambient_temperature": {
+        "name": "Effective ambient temperature"
+      },
+      "forecast_temperature": {
+        "name": "Forecast temperature"
+      },
+      "indoor_correction": {
+        "name": "Indoor correction"
+      },
+      "indoor_temperature_input": {
+        "name": "Indoor temperature input"
+      },
+      "adaptive_sample_interval": {
+        "name": "Adaptive sample interval"
+      },
+      "adaptive_max_gap": {
+        "name": "Adaptive maximum observation gap"
+      },
+      "adaptive_observation_period": {
+        "name": "Adaptive minimum observation period"
+      },
+      "adaptive_history_window": {
+        "name": "Adaptive observation history window"
+      },
+      "adaptive_starting_point_step": {
+        "name": "Adaptive starting point adjustment step"
+      },
+      "adaptive_curve_step": {
+        "name": "Adaptive curve adjustment step"
+      },
+      "adaptive_horizon_step": {
+        "name": "Adaptive prediction horizon adjustment step"
+      },
+      "adaptive_indoor_factor_step": {
+        "name": "Adaptive indoor factor adjustment step"
+      },
       "adaptive_learning_phase": {
         "name": "Adaptive learning phase",
         "state": {
           "paused": "Paused",
           "observing": "Observing",
-          "blending": "Blending",
           "active": "Active"
         }
       },
-      "estimated_cop": {"name": "COP"},
-      "estimated_spf": {"name": "SCOP"},
-      "estimated_heat_output": {"name": "Heat output"}
+      "adaptive_learning_evidence": {
+        "name": "Adaptive learning evidence (observations)"
+      },
+      "adaptive_room_error": {
+        "name": "Adaptive average room error"
+      },
+      "adaptive_room_error_slope": {
+        "name": "Adaptive weather-dependent room error slope"
+      },
+      "adaptive_room_error_correlation": {
+        "name": "Adaptive room error correlation"
+      },
+      "adaptive_response_hours": {
+        "name": "Adaptive estimated response delay"
+      },
+      "adaptive_response_gain": {
+        "name": "Adaptive estimated response gain"
+      }
     }
   },
   "exceptions": {

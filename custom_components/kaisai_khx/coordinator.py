@@ -28,7 +28,6 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 from modbus_connection import ModbusConnection, ModbusError
 
 from .adaptive import (
-    ADAPTIVE_CORRECTION_LIMIT,
     ADAPTIVE_STORAGE_VERSION,
     AdaptiveLearningModel,
     adaptive_storage_key,
@@ -127,8 +126,7 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.heat_curve_effective_ambient: float | None = None
         self.heat_curve_forecast_temperature: float | None = None
         self.heat_curve_indoor_correction: float | None = None
-        self.heat_curve_learned_correction: float | None = None
-        self.heat_curve_learning_confidence = 0
+        self.heat_curve_indoor_temperature: float | None = None
         self.heat_curve_learning_phase = "paused"
         self._forecast_points: list[tuple[datetime, float]] = []
         self._forecast_last_attempt = float("-inf")
@@ -136,6 +134,7 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._forecast_error: str | None = None
         self._forecast_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
+        self._settings_lock = asyncio.Lock()
         self._heat_curve_store: Store[dict[str, Any]] = Store(
             hass,
             HEAT_CURVE_STORAGE_VERSION,
@@ -213,9 +212,7 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.heat_curve = HeatCurveSettings.from_dict(stored)
         if isinstance(stored, dict) and "mode" not in stored:
             await self._heat_curve_store.async_save(self.heat_curve.as_dict())
-        self.adaptive_learning = AdaptiveLearningModel.from_dict(
-            await self._adaptive_store.async_load()
-        )
+        self.adaptive_learning = AdaptiveLearningModel.from_dict(await self._adaptive_store.async_load())
 
     async def async_load_efficiency(self, tracker: EfficiencyTracker) -> None:
         """Restore the configured tracker before the first poll."""
@@ -256,52 +253,44 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_efficiency_checkpoint = now
             self._efficiency_store.async_delay_save(tracker.as_dict, 0)
 
-    async def async_set_heat_curve_setting(
-        self, setting: HeatCurveSetting, value: str | float
-    ) -> None:
+    async def async_set_heat_curve_setting(self, setting: HeatCurveSetting, value: str | float) -> None:
         """Validate, persist, and apply one heat-curve setting."""
-        try:
-            updated = self.heat_curve.with_value(setting, value)
-        except HeatCurveLimitsError as exc:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="invalid_heat_curve_limits",
-                translation_placeholders={
-                    "low": str(value if setting == "low_limit" else self.heat_curve.low_limit),
-                    "high": str(value if setting == "high_limit" else self.heat_curve.high_limit),
-                },
-            ) from exc
-        except ValueError as exc:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="invalid_heat_curve_value",
-            ) from exc
-        await self._heat_curve_store.async_save(updated.as_dict())
-        self.heat_curve = updated
+        async with self._settings_lock:
+            try:
+                updated = self.heat_curve.with_value(setting, value)
+            except HeatCurveLimitsError as exc:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="invalid_heat_curve_limits",
+                    translation_placeholders={
+                        "low": str(value if setting == "low_limit" else self.heat_curve.low_limit),
+                        "high": str(value if setting == "high_limit" else self.heat_curve.high_limit),
+                    },
+                ) from exc
+            except ValueError as exc:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="invalid_heat_curve_value",
+                ) from exc
+            await self._heat_curve_store.async_save(updated.as_dict())
+            self.heat_curve = updated
+            self.adaptive_learning.pause()
         await self.async_apply_heat_curve(self.data or {})
         self.async_update_listeners()
 
     async def async_reset_adaptive_learning(self) -> None:
-        """Clear learned corrections without changing heat-curve settings."""
-        self.adaptive_learning = AdaptiveLearningModel()
-        self.heat_curve_learned_correction = 0.0
-        self.heat_curve_learning_confidence = 0
-        self.heat_curve_learning_phase = (
-            "observing" if self.heat_curve.mode is HeatCurveMode.ADAPTIVE else "paused"
-        )
-        await self._adaptive_store.async_remove()
-        self.heat_curve_status_details.update(
-            {
-                "learning_phase": self.heat_curve_learning_phase,
-                "learning_confidence": 0,
-                "learning_samples": 0,
-                "learning_updates": 0,
-                "learned_correction": 0.0,
-                "learning_last_update": None,
-                "learning_last_room_error": None,
-                "learning_last_adjustment": None,
-            }
-        )
+        """Clear observation history without changing any configured slider."""
+        async with self._settings_lock:
+            self.adaptive_learning = AdaptiveLearningModel()
+            await self._adaptive_store.async_remove()
+            self.heat_curve_learning_phase = "observing" if self.heat_curve.mode is HeatCurveMode.ADAPTIVE else "paused"
+            self.heat_curve_status_details.update(
+                {
+                    "learning_updates": 0,
+                    "learning_last_update": None,
+                    "learning_last_adjustment": None,
+                }
+            )
         self.async_update_listeners()
 
     async def async_remove_persistent_control_data(self) -> None:
@@ -343,6 +332,7 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except ModbusError as exc:
             if self.efficiency is not None:
                 self.efficiency.invalidate()
+            self.adaptive_learning.pause()
             self.failed_poll_count += 1
             if (
                 self.failed_poll_count >= FAILURES_UNTIL_UNAVAILABLE
@@ -381,15 +371,7 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.heat_curve_effective_ambient = None
         self.heat_curve_forecast_temperature = None
         self.heat_curve_indoor_correction = None
-        initial_estimate = (
-            self.adaptive_learning.estimate(ambient) if ambient is not None else None
-        )
-        self.heat_curve_learned_correction = (
-            initial_estimate.correction if initial_estimate is not None else 0.0
-        )
-        self.heat_curve_learning_confidence = (
-            initial_estimate.confidence if initial_estimate is not None else 0
-        )
+        self.heat_curve_indoor_temperature = self._read_indoor_temperature()
         self.heat_curve_learning_phase = "paused"
 
         if selected_mode is HeatCurveMode.MANUAL:
@@ -398,7 +380,6 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 effective_mode=HeatCurveMode.MANUAL.value,
                 reason="manual",
                 explanation="Automatic heating-target control is disabled",
-                ambient_temperature=ambient,
             )
             return
         if not self.control_enabled or not self.heating_enabled:
@@ -406,7 +387,6 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "suspended",
                 reason="heating_control_disabled",
                 explanation="Automatic control is unavailable because heating control is disabled",
-                ambient_temperature=ambient,
             )
             return
         power = data.get("power_state") or data.get("power")
@@ -415,7 +395,6 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "suspended",
                 reason="heat_pump_off",
                 explanation="Automatic control is paused because the heat pump is off",
-                ambient_temperature=ambient,
             )
             return
         if data.get("mode") != "heating":
@@ -423,14 +402,12 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "suspended",
                 reason="heating_inactive",
                 explanation="Automatic control is paused because the heat pump is not in heating mode",
-                ambient_temperature=ambient,
             )
             return
 
         effective_temperature = ambient
         effective_mode = HeatCurveMode.AMBIENT.value
         fallback_reason: str | None = None
-        forecast_target_time: datetime | None = None
         indoor_temperature: float | None = None
         indoor_correction = 0.0
         forecast_available = False
@@ -454,7 +431,6 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 forecast_available = True
                 effective_temperature = prediction.effective_temperature
                 self.heat_curve_forecast_temperature = prediction.forecast_temperature
-                forecast_target_time = prediction.target_time
                 effective_mode = HeatCurveMode.PREDICTIVE.value
             elif ambient is not None:
                 fallback_reason = self._forecast_error or "forecast_unavailable"
@@ -463,7 +439,6 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "suspended",
                     reason=self._forecast_error or "outdoor_temperature_unavailable",
                     explanation="Neither an hourly forecast nor the KAISAI ambient temperature is available",
-                    ambient_temperature=None,
                 )
                 return
 
@@ -472,12 +447,11 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "suspended",
                 reason="ambient_temperature_unavailable",
                 explanation="The KAISAI ambient temperature is unavailable",
-                ambient_temperature=None,
             )
             return
 
         if selected_mode in (HeatCurveMode.PREDICTIVE_INDOOR, HeatCurveMode.ADAPTIVE):
-            indoor_temperature = self._read_indoor_temperature()
+            indoor_temperature = self.heat_curve_indoor_temperature
             correction = indoor_temperature_correction(self.heat_curve, indoor_temperature)
             if correction is None:
                 fallback_reason = (
@@ -499,10 +473,10 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "suspended",
                 reason="outdoor_temperature_unavailable",
                 explanation="No usable outdoor temperature is available",
-                ambient_temperature=ambient,
             )
             return
 
+        calculation_settings = self.heat_curve
         definition = self.profile.registers[self.profile.heat_target_key]
         calculation = calculate_heat_curve(
             self.heat_curve,
@@ -518,56 +492,48 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "suspended",
                 reason="invalid_effective_limits",
                 explanation="The configured limits do not permit a safe heating target",
-                ambient_temperature=ambient,
             )
             return
 
-        base_target = calculation.target
-        learned_correction_applied = 0.0
         if selected_mode is HeatCurveMode.ADAPTIVE:
-            estimate = self.adaptive_learning.estimate(effective_temperature)
-            self.heat_curve_learned_correction = estimate.correction
-            self.heat_curve_learning_confidence = estimate.confidence
-            if forecast_available and indoor_available and indoor_temperature is not None:
-                if self.adaptive_learning.observe(
-                    now=dt_util.utcnow(),
-                    effective_ambient=effective_temperature,
-                    indoor_temperature=indoor_temperature,
-                    indoor_target=self.heat_curve.indoor_target,
-                    response_hours=self.heat_curve.prediction_horizon,
-                ):
-                    self._adaptive_store.async_delay_save(
-                        lambda: self.adaptive_learning.as_dict(),
-                        30,
-                    )
-                estimate = self.adaptive_learning.estimate(effective_temperature)
-                learned_correction_applied = round(
-                    estimate.correction * estimate.confidence / 100,
-                    2,
-                )
-                self.heat_curve_learned_correction = estimate.correction
-                self.heat_curve_learning_confidence = estimate.confidence
-                self.heat_curve_learning_phase = estimate.phase
+            current_target = valid_temperature(data.get(self.profile.heat_target_key))
+            if (
+                forecast_available
+                and indoor_available
+                and indoor_temperature is not None
+                and current_target is not None
+                and not self.heat_curve_last_error
+                and calculation.effective_low < current_target < calculation.effective_high
+                and calculation.effective_low < calculation.raw_target < calculation.effective_high
+            ):
                 effective_mode = HeatCurveMode.ADAPTIVE.value
-                calculation = calculate_heat_curve(
-                    self.heat_curve,
-                    effective_temperature,
-                    indoor_correction=indoor_correction + learned_correction_applied,
-                    step=definition.step or 0.5,
-                    step_origin=definition.minimum or 0.0,
-                    target_minimum=definition.minimum,
-                    target_maximum=definition.maximum,
-                )
-                if calculation is None:
-                    self._set_heat_curve_status(
-                        "suspended",
-                        reason="invalid_effective_limits",
-                        explanation="The configured limits do not permit a safe heating target",
-                        ambient_temperature=ambient,
+                async with self._settings_lock:
+                    if self.heat_curve != calculation_settings:
+                        return
+                    settings = self.heat_curve
+                    now = dt_util.utcnow()
+                    proposed = self.adaptive_learning.observe(
+                        now=now,
+                        effective_ambient=effective_temperature,
+                        indoor_temperature=indoor_temperature,
+                        water_target=current_target,
+                        settings=settings,
                     )
+                    if proposed is not None:
+                        # Commit exactly the settings exposed by the Number entities.
+                        await self._heat_curve_store.async_save(proposed.as_dict())
+                        self.heat_curve = proposed
+                        self.adaptive_learning.accept(settings, proposed, now)
+                        await self._adaptive_store.async_save(self.adaptive_learning.as_dict())
+                    self.heat_curve_learning_phase = "active" if self.adaptive_learning.ready else "observing"
+                if proposed is not None:
+                    # Recompute forecast and indoor correction from the new sliders.
+                    await self.async_apply_heat_curve(data)
                     return
             else:
-                self.heat_curve_learning_phase = "paused"
+                self.adaptive_learning.pause()
+        else:
+            self.adaptive_learning.pause()
         target = calculation.target
         self.heat_curve_last_target = target
         self.heat_curve_effective_ambient = effective_temperature
@@ -580,36 +546,40 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             status = "learning"
             status_reason = "learning_observing"
             explanation = "Adaptive learning is observing the delayed indoor response"
-        elif selected_mode is HeatCurveMode.ADAPTIVE and self.heat_curve_learning_phase == "blending":
-            status = "learning"
-            status_reason = "learning_blending"
-            explanation = "Adaptive learning is gradually blending in a bounded learned correction"
         elif selected_mode is HeatCurveMode.ADAPTIVE:
-            explanation = "Adaptive learning is active with full confidence for this temperature range"
+            explanation = (
+                "Adaptive learning is evaluating the shared parameters"
+                if self.heat_curve_learning_phase == "active"
+                else "Adaptive learning is paused; shared parameters are unchanged"
+            )
         else:
             explanation = "Automatic heating-target control is active"
+        target_limit = None
+        if calculation.raw_target < calculation.effective_low:
+            target_limit = "low"
+        elif calculation.raw_target > calculation.effective_high:
+            target_limit = "high"
         self._set_heat_curve_status(
             status,
             effective_mode=effective_mode,
             reason=status_reason,
             explanation=explanation,
-            ambient_temperature=ambient,
-            effective_ambient_temperature=effective_temperature,
-            forecast_target_time=forecast_target_time,
-            indoor_temperature=indoor_temperature,
-            indoor_correction=self.heat_curve_indoor_correction,
-            base_calculated_target=base_target,
-            learned_correction_applied=learned_correction_applied,
-            raw_target=calculation.raw_target,
-            calculated_target=target,
+            target_limit=target_limit,
         )
         current_target = data.get(self.profile.heat_target_key)
         if not heat_curve_target_needs_write(current_target, target):
             self.heat_curve_last_error = None
-            self.heat_curve_status_details["explanation"] = f"{explanation}; controller target already matches"
+            self.heat_curve_status_details.update(
+                {
+                    "explanation": f"{explanation}; controller target already matches",
+                    "last_error": None,
+                }
+            )
             return
 
         async with self._write_lock:
+            if self.heat_curve != calculation_settings:
+                return
             try:
                 await self.device.write(self.profile.heat_target_key, target)
             except (ModbusError, RuntimeError, ValueError) as exc:
@@ -619,6 +589,8 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else:
                     _LOGGER.debug("Heat-curve write still failing for %s: %s", self.config_entry.title, message)
                 self.heat_curve_last_error = message
+                self.adaptive_learning.pause()
+                self.heat_curve_learning_phase = "paused"
                 self.heat_curve_status = "write_error"
                 self.heat_curve_status_details.update(
                     {
@@ -726,9 +698,12 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         reason: str,
         explanation: str,
         effective_mode: str | None = None,
-        **details: Any,
+        target_limit: str | None = None,
     ) -> None:
         """Update the human- and machine-readable controller status."""
+        if status in ("manual", "suspended", "fallback", "write_error"):
+            self.adaptive_learning.pause()
+            self.heat_curve_learning_phase = "paused"
         self.heat_curve_status = status
         self.heat_curve_status_details = {
             "selected_mode": self.heat_curve.mode.value,
@@ -736,30 +711,16 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "reason": reason,
             "explanation": explanation,
             "weather_entity": self.weather_entity,
-            "forecast_temperature": self.heat_curve_forecast_temperature,
-            "prediction_horizon": self.heat_curve.prediction_horizon,
             "forecast_last_success": self._forecast_last_success,
             "forecast_error": self._forecast_error,
             "indoor_sensor": self.indoor_temperature_entity,
-            "indoor_target": self.heat_curve.indoor_target,
-            "curve_starting_point": self.heat_curve.starting_point,
-            "curve_slope": self.heat_curve.curve,
-            "low_limit": self.heat_curve.low_limit,
-            "high_limit": self.heat_curve.high_limit,
             "last_applied_target": self.heat_curve_last_written_target,
             "last_write_time": self.heat_curve_last_write_time,
             "last_error": self.heat_curve_last_error,
-            "learning_phase": self.heat_curve_learning_phase,
-            "learning_confidence": self.heat_curve_learning_confidence,
-            "learning_samples": self.adaptive_learning.total_samples,
             "learning_updates": self.adaptive_learning.learning_updates,
-            "learned_correction": self.heat_curve_learned_correction,
-            "learning_correction_limit": ADAPTIVE_CORRECTION_LIMIT,
-            "learning_response_window_hours": self.heat_curve.prediction_horizon,
             "learning_last_update": self.adaptive_learning.last_update_time,
-            "learning_last_room_error": self.adaptive_learning.last_room_error,
             "learning_last_adjustment": self.adaptive_learning.last_adjustment,
-            **details,
+            "target_limit": target_limit,
         }
 
     @staticmethod

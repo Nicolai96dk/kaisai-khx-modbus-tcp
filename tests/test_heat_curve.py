@@ -133,10 +133,7 @@ def test_predictive_temperature_uses_time_weighted_forecast_path() -> None:
 
 def test_predictive_temperature_interpolates_exact_horizon() -> None:
     now = datetime(2026, 1, 1, 0, 30, tzinfo=UTC)
-    points = [
-        (datetime(2026, 1, 1, hour, tzinfo=UTC), float(hour))
-        for hour in range(13)
-    ]
+    points = [(datetime(2026, 1, 1, hour, tzinfo=UTC), float(hour)) for hour in range(13)]
 
     prediction = predictive_temperature(0.5, points, now=now, horizon_hours=8)
 
@@ -147,7 +144,10 @@ def test_predictive_temperature_interpolates_exact_horizon() -> None:
 def test_indoor_correction_is_slow_and_bounded() -> None:
     settings = HeatCurveSettings(indoor_target=21)
 
-    assert indoor_temperature_correction(settings, 20.5) == 0.5
+    assert indoor_temperature_correction(settings, 20.5) == 0.2
+    assert indoor_temperature_correction(settings, 20.8) == 0
+    assert indoor_temperature_correction(settings.with_value("indoor_compensation_factor", 2), 20.5) == 0.4
+    assert indoor_temperature_correction(settings.with_value("indoor_compensation_limit", 1), 10) == 1
     assert indoor_temperature_correction(settings, 10) == 2
     assert indoor_temperature_correction(settings, 30) == -2
     assert indoor_temperature_correction(settings, None) is None

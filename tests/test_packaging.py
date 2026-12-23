@@ -62,6 +62,9 @@ def test_hacs_and_translation_metadata() -> None:
         "heat_curve_low_limit",
         "prediction_horizon",
         "indoor_target_temperature",
+        "indoor_compensation_factor",
+        "indoor_compensation_limit",
+        "indoor_temperature_tolerance",
     } <= strings["entity"]["number"].keys()
     assert {
         "heat_curve_status",
@@ -69,8 +72,13 @@ def test_hacs_and_translation_metadata() -> None:
         "effective_ambient_temperature",
         "forecast_temperature",
         "indoor_correction",
-        "learned_correction",
-        "adaptive_learning_confidence",
+        "indoor_temperature_input",
+        "adaptive_observation_period",
+        "adaptive_sample_interval",
+        "adaptive_starting_point_step",
+        "adaptive_curve_step",
+        "adaptive_horizon_step",
+        "adaptive_indoor_factor_step",
         "adaptive_learning_phase",
     } <= strings["entity"]["sensor"].keys()
     assert "invalid_heat_curve_limits" in strings["exceptions"]
@@ -130,7 +138,7 @@ def test_number_selector_never_receives_a_null_step() -> None:
     """A null selector step prevents Home Assistant from loading the first form."""
     source = (ROOT / "custom_components/kaisai_khx/config_flow.py").read_text()
     assert "step=step" not in source
-    assert 'if step is not None:' in source
+    assert "if step is not None:" in source
     assert 'config["step"] = step' in source
 
 
@@ -138,8 +146,8 @@ def test_release_versions_match() -> None:
     manifest = json.loads((ROOT / "custom_components/kaisai_khx/manifest.json").read_text())
     const_source = (ROOT / "custom_components/kaisai_khx/const.py").read_text()
     release_workflow = (ROOT / ".github/workflows/release.yml").read_text()
-    assert manifest["version"] == "0.7.5"
-    assert 'VERSION = "0.7.5"' in const_source
+    assert manifest["version"] == "0.8.0"
+    assert 'VERSION = "0.8.0"' in const_source
     assert '--title "${GITHUB_REF_NAME}"' in release_workflow
 
 
@@ -171,8 +179,70 @@ def test_no_generic_write_surface_exists() -> None:
     assert "SEMANTIC_WRITE_ALLOWLIST" in (integration / "profile.py").read_text()
     heat_curve = (integration / "heat_curve.py").read_text()
     coordinator = (integration / "coordinator.py").read_text()
-    assert 'self.profile.heat_target_key, target' in coordinator
+    assert "self.profile.heat_target_key, target" in coordinator
     assert "write_register" not in heat_curve
     button = (integration / "button.py").read_text()
     assert "device.write" not in button
     assert "async_reset_adaptive_learning" in button
+
+
+def test_heat_curve_status_attributes_are_decision_focused() -> None:
+    """Guard the public status schema without requiring the HA runtime."""
+    import ast
+
+    source = (ROOT / "custom_components/kaisai_khx/coordinator.py").read_text()
+    module = ast.parse(source)
+    expected = {
+        "selected_mode",
+        "effective_mode",
+        "reason",
+        "explanation",
+        "weather_entity",
+        "forecast_last_success",
+        "forecast_error",
+        "indoor_sensor",
+        "last_applied_target",
+        "last_write_time",
+        "last_error",
+        "learning_updates",
+        "learning_last_update",
+        "learning_last_adjustment",
+        "target_limit",
+    }
+
+    def is_status_details(node: ast.AST) -> bool:
+        return isinstance(node, ast.Attribute) and node.attr == "heat_curve_status_details"
+
+    assignments = [
+        node.value
+        for node in ast.walk(module)
+        if isinstance(node, ast.Assign) and any(is_status_details(target) for target in node.targets)
+    ]
+    assert len(assignments) == 1
+    assert isinstance(assignments[0], ast.Dict)
+    assert {key.value for key in assignments[0].keys if isinstance(key, ast.Constant)} == expected
+
+    # Reset, successful writes and failed writes must not reintroduce duplicates.
+    for node in ast.walk(module):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "update"
+            and is_status_details(node.func.value)
+        ):
+            assert isinstance(node.args[0], ast.Dict)
+            assert {key.value for key in node.args[0].keys if isinstance(key, ast.Constant)} <= expected
+
+    # Every caller can only pass the explicit decision inputs.
+    for node in ast.walk(module):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_set_heat_curve_status"
+        ):
+            assert {keyword.arg for keyword in node.keywords} <= {
+                "effective_mode",
+                "reason",
+                "explanation",
+                "target_limit",
+            }

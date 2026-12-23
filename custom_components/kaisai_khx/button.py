@@ -20,7 +20,7 @@ async def async_setup_entry(
 
 
 class ResetAdaptiveLearningButton(KaisaiLocalConfigEntity, ButtonEntity):
-    """Clear only the persistent adaptive-learning model."""
+    """Clear observations without changing the tuned settings."""
 
     _attr_translation_key = "reset_adaptive_learning"
     _attr_icon = "mdi:brain"
@@ -29,5 +29,5 @@ class ResetAdaptiveLearningButton(KaisaiLocalConfigEntity, ButtonEntity):
         super().__init__(coordinator, "reset_adaptive_learning")
 
     async def async_press(self) -> None:
-        """Reset learned corrections without changing Modbus state."""
+        """Reset observations without changing sliders or Modbus state."""
         await self.coordinator.async_reset_adaptive_learning()

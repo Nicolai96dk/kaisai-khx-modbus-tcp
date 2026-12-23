@@ -4,11 +4,22 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorEntityDescription, SensorStateClass
-from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfFrequency, UnitOfPower, UnitOfTemperature
+from homeassistant.const import EntityCategory, UnitOfFrequency, UnitOfPower, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
+from .adaptive import (
+    CURVE_STEP,
+    HORIZON_STEP,
+    INDOOR_FACTOR_STEP,
+    MAX_GAP,
+    MIN_OBSERVATION,
+    OBSERVATION_WINDOW,
+    SAMPLE_INTERVAL,
+    STARTING_POINT_STEP,
+    evidence_rules,
+)
 from .const import DOMAIN
 from .coordinator import KaisaiConfigEntry, KaisaiCoordinator
 from .entity import KaisaiEntity, KaisaiLocalConfigEntity
@@ -138,10 +149,45 @@ async def async_setup_entry(
     entities: list[SensorEntity] = [KaisaiSensor(coordinator, description) for description in descriptions]
     if coordinator.fault_monitoring_enabled:
         entities.append(KaisaiActiveFaultSensor(coordinator))
+    if coordinator.efficiency is not None:
+        entities.extend(
+            (
+                KaisaiEfficiencySensor(coordinator, "estimated_cop"),
+                KaisaiEfficiencySensor(coordinator, "estimated_spf"),
+                KaisaiHeatOutputSensor(coordinator),
+            )
+        )
     if coordinator.control_enabled and coordinator.heating_enabled:
         entities.extend(
             [
                 HeatCurveStatusSensor(coordinator),
+                HeatCurveValueSensor(
+                    coordinator,
+                    "indoor_temperature_input",
+                    "indoor_temperature_input",
+                    "heat_curve_indoor_temperature",
+                ),
+                AdaptiveLearningPhaseSensor(coordinator),
+                AdaptiveEvidenceSensor(coordinator),
+                AdaptiveMeasurementSensor(coordinator, "adaptive_room_error", "last_room_error", "°C"),
+                AdaptiveMeasurementSensor(coordinator, "adaptive_room_error_slope", "room_error_slope"),
+                AdaptiveMeasurementSensor(coordinator, "adaptive_room_error_correlation", "room_error_correlation"),
+                AdaptiveMeasurementSensor(coordinator, "adaptive_response_hours", "estimated_response_hours", "h"),
+                AdaptiveMeasurementSensor(coordinator, "adaptive_response_gain", "estimated_response_gain"),
+                AdaptiveRuleSensor(
+                    coordinator, "adaptive_sample_interval", SAMPLE_INTERVAL.total_seconds() / 60, "min"
+                ),
+                AdaptiveRuleSensor(coordinator, "adaptive_max_gap", MAX_GAP.total_seconds() / 60, "min"),
+                AdaptiveRuleSensor(
+                    coordinator, "adaptive_observation_period", MIN_OBSERVATION.total_seconds() / 3600, "h"
+                ),
+                AdaptiveRuleSensor(
+                    coordinator, "adaptive_history_window", OBSERVATION_WINDOW.total_seconds() / 3600, "h"
+                ),
+                AdaptiveRuleSensor(coordinator, "adaptive_starting_point_step", STARTING_POINT_STEP, "°C"),
+                AdaptiveRuleSensor(coordinator, "adaptive_curve_step", CURVE_STEP),
+                AdaptiveRuleSensor(coordinator, "adaptive_horizon_step", HORIZON_STEP, "h"),
+                AdaptiveRuleSensor(coordinator, "adaptive_indoor_factor_step", INDOOR_FACTOR_STEP),
                 HeatCurveValueSensor(
                     coordinator,
                     "calculated_heating_target",
@@ -166,23 +212,7 @@ async def async_setup_entry(
                     "indoor_correction",
                     "heat_curve_indoor_correction",
                 ),
-                HeatCurveValueSensor(
-                    coordinator,
-                    "learned_correction",
-                    "learned_correction",
-                    "heat_curve_learned_correction",
-                ),
-                AdaptiveLearningConfidenceSensor(coordinator),
-                AdaptiveLearningPhaseSensor(coordinator),
             ]
-        )
-    if coordinator.efficiency is not None:
-        entities.extend(
-            (
-                KaisaiEfficiencySensor(coordinator, "estimated_cop"),
-                KaisaiEfficiencySensor(coordinator, "estimated_spf"),
-                KaisaiHeatOutputSensor(coordinator),
-            )
         )
     async_add_entities(entities)
 
@@ -256,82 +286,6 @@ class KaisaiActiveFaultSensor(KaisaiEntity, SensorEntity):
         }
 
 
-class HeatCurveStatusSensor(KaisaiLocalConfigEntity, SensorEntity):
-    """Explain the selected and effective heating-target control modes."""
-
-    _attr_translation_key = "heat_curve_status"
-    _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options: ClassVar[list[str]] = [
-        "manual",
-        "active",
-        "fallback",
-        "learning",
-        "suspended",
-        "write_error",
-    ]
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, coordinator):
-        super().__init__(coordinator, "heat_curve_status")
-
-    @property
-    def native_value(self) -> str:
-        return self.coordinator.heat_curve_status
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        return dict(self.coordinator.heat_curve_status_details)
-
-
-class HeatCurveValueSensor(KaisaiLocalConfigEntity, SensorEntity):
-    """Expose a numeric intermediate value from heating-target control."""
-
-    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
-    _attr_device_class = SensorDeviceClass.TEMPERATURE
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, coordinator, key: str, translation_key: str, coordinator_attribute: str):
-        super().__init__(coordinator, key)
-        self._attr_translation_key = translation_key
-        self._coordinator_attribute = coordinator_attribute
-
-    @property
-    def native_value(self) -> float | None:
-        return getattr(self.coordinator, self._coordinator_attribute)
-
-
-class AdaptiveLearningConfidenceSensor(KaisaiLocalConfigEntity, SensorEntity):
-    """Expose confidence in the learned correction at the current temperature."""
-
-    _attr_translation_key = "adaptive_learning_confidence"
-    _attr_native_unit_of_measurement = PERCENTAGE
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, coordinator) -> None:
-        super().__init__(coordinator, "adaptive_learning_confidence")
-
-    @property
-    def native_value(self) -> int:
-        return self.coordinator.heat_curve_learning_confidence
-
-
-class AdaptiveLearningPhaseSensor(KaisaiLocalConfigEntity, SensorEntity):
-    """Expose the current adaptive-learning phase."""
-
-    _attr_translation_key = "adaptive_learning_phase"
-    _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options: ClassVar[list[str]] = ["paused", "observing", "blending", "active"]
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, coordinator) -> None:
-        super().__init__(coordinator, "adaptive_learning_phase")
-
-    @property
-    def native_value(self) -> str:
-        return self.coordinator.heat_curve_learning_phase
-
-
 class KaisaiHeatOutputSensor(KaisaiEntity, SensorEntity):
     """Estimated water-side thermal power."""
 
@@ -396,3 +350,109 @@ class KaisaiEfficiencySensor(KaisaiEntity, SensorEntity):
             "electrical_energy_kwh": round(totals.electricity_kwh, 3),
             "observed_hours": round(totals.observed_hours, 2),
         }
+
+
+class HeatCurveStatusSensor(KaisaiLocalConfigEntity, SensorEntity):
+    """Explain the selected and effective heating-target control modes."""
+
+    _attr_translation_key = "heat_curve_status"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options: ClassVar[list[str]] = [
+        "manual",
+        "active",
+        "fallback",
+        "learning",
+        "suspended",
+        "write_error",
+    ]
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "heat_curve_status")
+
+    @property
+    def native_value(self) -> str:
+        return self.coordinator.heat_curve_status
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return dict(self.coordinator.heat_curve_status_details)
+
+
+class HeatCurveValueSensor(KaisaiLocalConfigEntity, SensorEntity):
+    """Expose a numeric intermediate value from heating-target control."""
+
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, key: str, translation_key: str, coordinator_attribute: str):
+        super().__init__(coordinator, key)
+        self._attr_translation_key = translation_key
+        self._coordinator_attribute = coordinator_attribute
+
+    @property
+    def native_value(self) -> float | None:
+        return getattr(self.coordinator, self._coordinator_attribute)
+
+
+class AdaptiveLearningPhaseSensor(KaisaiLocalConfigEntity, SensorEntity):
+    """Expose whether learning is observing, evaluating, or paused."""
+
+    _attr_translation_key = "adaptive_learning_phase"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options: ClassVar[list[str]] = ["paused", "observing", "active"]
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "adaptive_learning_phase")
+
+    @property
+    def native_value(self) -> str:
+        return self.coordinator.heat_curve_learning_phase
+
+
+class AdaptiveRuleSensor(KaisaiLocalConfigEntity, SensorEntity):
+    """Expose a read-only parameter of the passive learning algorithm."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, key: str, value: float, unit: str | None = None):
+        super().__init__(coordinator, key)
+        self._attr_translation_key = key
+        self._attr_native_value = value
+        self._attr_native_unit_of_measurement = unit
+
+
+class AdaptiveEvidenceSensor(KaisaiLocalConfigEntity, SensorEntity):
+    """Observation count with all fixed statistical evidence thresholds."""
+
+    _attr_translation_key = "adaptive_learning_evidence"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "adaptive_learning_evidence")
+
+    @property
+    def native_value(self) -> int:
+        return len(self.coordinator.adaptive_learning.samples)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return evidence_rules()
+
+
+class AdaptiveMeasurementSensor(KaisaiLocalConfigEntity, SensorEntity):
+    """Expose the observed evidence used for parameter adjustment."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, key: str, attribute: str, unit: str | None = None):
+        super().__init__(coordinator, key)
+        self._attr_translation_key = key
+        self._attr_native_unit_of_measurement = unit
+        self._attribute = attribute
+
+    @property
+    def native_value(self) -> float | int | None:
+        return getattr(self.coordinator.adaptive_learning, self._attribute)

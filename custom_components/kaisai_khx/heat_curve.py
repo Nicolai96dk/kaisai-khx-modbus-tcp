@@ -28,6 +28,9 @@ type HeatCurveSetting = Literal[
     "low_limit",
     "prediction_horizon",
     "indoor_target",
+    "indoor_compensation_factor",
+    "indoor_compensation_limit",
+    "indoor_temperature_tolerance",
 ]
 
 DEFAULT_HEAT_CURVE_MODE: Final = HeatCurveMode.MANUAL
@@ -47,6 +50,8 @@ INDOOR_TARGET_MIN: Final = 15.0
 INDOOR_TARGET_MAX: Final = 25.0
 INDOOR_CORRECTION_FACTOR: Final = 1.0
 INDOOR_CORRECTION_LIMIT: Final = 2.0
+INDOOR_FACTOR_MAX: Final = 3.0
+INDOOR_LIMIT_MAX: Final = 5.0
 HEAT_CURVE_STORAGE_VERSION: Final = 1
 
 
@@ -70,6 +75,9 @@ class HeatCurveSettings:
     low_limit: float = DEFAULT_HEAT_CURVE_LOW_LIMIT
     prediction_horizon: int = DEFAULT_PREDICTION_HORIZON
     indoor_target: float = DEFAULT_INDOOR_TARGET
+    indoor_compensation_factor: float = INDOOR_CORRECTION_FACTOR
+    indoor_compensation_limit: float = INDOOR_CORRECTION_LIMIT
+    indoor_temperature_tolerance: float = 0.3
 
     @property
     def enabled(self) -> bool:
@@ -95,6 +103,9 @@ class HeatCurveSettings:
                 low_limit=float(stored.get("low_limit", DEFAULT_HEAT_CURVE_LOW_LIMIT)),
                 prediction_horizon=int(stored.get("prediction_horizon", DEFAULT_PREDICTION_HORIZON)),
                 indoor_target=float(stored.get("indoor_target", DEFAULT_INDOOR_TARGET)),
+                indoor_compensation_factor=float(stored.get("indoor_compensation_factor", INDOOR_CORRECTION_FACTOR)),
+                indoor_compensation_limit=float(stored.get("indoor_compensation_limit", INDOOR_CORRECTION_LIMIT)),
+                indoor_temperature_tolerance=float(stored.get("indoor_temperature_tolerance", 0.3)),
             )
             settings.validate()
         except (TypeError, ValueError):
@@ -111,6 +122,9 @@ class HeatCurveSettings:
             "low_limit": self.low_limit,
             "prediction_horizon": self.prediction_horizon,
             "indoor_target": self.indoor_target,
+            "indoor_compensation_factor": self.indoor_compensation_factor,
+            "indoor_compensation_limit": self.indoor_compensation_limit,
+            "indoor_temperature_tolerance": self.indoor_temperature_tolerance,
         }
 
     def validate(self) -> None:
@@ -129,6 +143,17 @@ class HeatCurveSettings:
             raise ValueError("Prediction horizon must be between 1 and 12 hours")
         if not isfinite(self.indoor_target) or not INDOOR_TARGET_MIN <= self.indoor_target <= INDOOR_TARGET_MAX:
             raise ValueError("Indoor target must be between 15 and 25 °C")
+
+        if (
+            not isfinite(self.indoor_compensation_factor)
+            or not 0 <= self.indoor_compensation_factor <= INDOOR_FACTOR_MAX
+        ):
+            raise ValueError("Indoor compensation factor must be between 0 and 3")
+        if not isfinite(self.indoor_compensation_limit) or not 0 <= self.indoor_compensation_limit <= INDOOR_LIMIT_MAX:
+            raise ValueError("Indoor compensation limit must be between 0 and 5")
+
+        if not isfinite(self.indoor_temperature_tolerance) or not 0 <= self.indoor_temperature_tolerance <= 1:
+            raise ValueError("Indoor temperature tolerance must be between 0 and 1")
 
     def with_value(self, setting: HeatCurveSetting, value: str | float) -> HeatCurveSettings:
         """Return settings with one validated value changed."""
@@ -246,13 +271,15 @@ def indoor_temperature_correction(settings: HeatCurveSettings, indoor_temperatur
     indoor = valid_temperature(indoor_temperature)
     if indoor is None:
         return None
-    correction = (settings.indoor_target - indoor) * INDOOR_CORRECTION_FACTOR
-    return round(min(max(correction, -INDOOR_CORRECTION_LIMIT), INDOOR_CORRECTION_LIMIT), 2)
+    error = settings.indoor_target - indoor
+    if abs(error) <= settings.indoor_temperature_tolerance:
+        return 0.0
+    residual = error - settings.indoor_temperature_tolerance * (1 if error > 0 else -1)
+    correction = residual * settings.indoor_compensation_factor
+    return round(min(max(correction, -settings.indoor_compensation_limit), settings.indoor_compensation_limit), 2)
 
 
-def _interpolate_temperature(
-    points: list[tuple[datetime, float]], target_time: datetime
-) -> float | None:
+def _interpolate_temperature(points: list[tuple[datetime, float]], target_time: datetime) -> float | None:
     """Interpolate a temperature at an exact forecast time."""
     before: tuple[datetime, float] | None = None
     after: tuple[datetime, float] | None = None

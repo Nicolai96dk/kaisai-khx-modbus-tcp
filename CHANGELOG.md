@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here.
 
+## 0.8.0 — 2026-12-23
+
+- Simplified Heat curve status attributes: retained decision, fallback, limiting, write and learning-adjustment details while removing duplicate slider and sensor values.
+
+- Replaced adaptive temperature buckets and hidden corrections with passive tuning of the shared starting point, slope, prediction horizon and indoor compensation factor.
+- Added sliders for indoor compensation factor, correction limit and room-temperature tolerance. User-defined floor and ceiling are never tuned automatically.
+- Added diagnostic sensors showing observed inputs and fixed learning rules; preserved tuned slider values across restarts and mode changes.
+- Retired learned-correction and confidence entities; legacy bucket corrections are not migrated.
+
 ## 0.7.5 — 2026-11-25
 
 - Add estimated heat output in kW with one decimal place by default.
