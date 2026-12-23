@@ -6,7 +6,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import KaisaiConfigEntry
-from .entity import KaisaiEntity
+from .entity import KaisaiEntity, KaisaiLocalConfigEntity
 
 PARALLEL_UPDATES = 1
 
@@ -18,6 +18,8 @@ async def async_setup_entry(
     entities: list[SwitchEntity] = []
     if coordinator.control_enabled and coordinator.power_switch_enabled:
         entities.append(PowerSwitch(coordinator))
+    if coordinator.price_entity and coordinator.control_enabled and coordinator.heating_enabled:
+        entities.append(PriceOptimizationSwitch(coordinator))
     async_add_entities(entities)
 
 
@@ -38,3 +40,20 @@ class PowerSwitch(KaisaiEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs):
         await self.coordinator.async_write("power", 0)
+
+
+class PriceOptimizationSwitch(KaisaiLocalConfigEntity, SwitchEntity):
+    _attr_translation_key = "price_optimization"
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "price_optimization")
+
+    @property
+    def is_on(self):
+        return self.coordinator.heat_curve.price_enabled
+
+    async def async_turn_on(self, **kwargs):
+        await self.coordinator.async_set_heat_curve_setting("price_enabled", True)
+
+    async def async_turn_off(self, **kwargs):
+        await self.coordinator.async_set_heat_curve_setting("price_enabled", False)

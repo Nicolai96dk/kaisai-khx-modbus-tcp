@@ -54,6 +54,7 @@ from .const import (
     CONF_PERFORMANCE_DIAGNOSTICS,
     CONF_POWER_STATE_READBACK,
     CONF_POWER_SWITCH,
+    CONF_PRICE_ENTITY,
     CONF_PROFILE,
     CONF_SCAN_INTERVAL,
     CONF_UNIT_ID,
@@ -114,9 +115,7 @@ def _number_box(minimum: float, maximum: float, *, step: float | None = None) ->
 
 def _profile_selector(default: str = DEFAULT_PROFILE) -> SelectSelector:
     """Return the exact-model selector; Generic and Custom are intentionally absent."""
-    return SelectSelector(
-        SelectSelectorConfig(options=PROFILE_OPTIONS, mode=SelectSelectorMode.DROPDOWN)
-    )
+    return SelectSelector(SelectSelectorConfig(options=PROFILE_OPTIONS, mode=SelectSelectorMode.DROPDOWN))
 
 
 def _temperature_sources(dhw_enabled: bool) -> list[dict[str, str]]:
@@ -195,6 +194,13 @@ def advanced_schema(defaults: dict[str, Any], *, dhw_enabled: bool) -> vol.Schem
                     multiple=False,
                 )
             ),
+            (
+                vol.Optional(CONF_PRICE_ENTITY, default=defaults[CONF_PRICE_ENTITY])
+                if defaults.get(CONF_PRICE_ENTITY)
+                else vol.Optional(CONF_PRICE_ENTITY)
+            ): EntitySelector(
+                EntitySelectorConfig(filter=[{"domain": "sensor", "integration": "energidataservice"}], multiple=False)
+            ),
         }
     )
 
@@ -202,7 +208,7 @@ def advanced_schema(defaults: dict[str, Any], *, dhw_enabled: bool) -> vol.Schem
 def _update_advanced_options(options: dict[str, Any], values: dict[str, Any]) -> None:
     """Apply advanced values while allowing optional entity selections to be cleared."""
     options.update(values)
-    for key in (CONF_WEATHER_ENTITY, CONF_INDOOR_TEMPERATURE_ENTITY):
+    for key in (CONF_WEATHER_ENTITY, CONF_INDOOR_TEMPERATURE_ENTITY, CONF_PRICE_ENTITY):
         if not values.get(key):
             options.pop(key, None)
 
@@ -301,9 +307,7 @@ class KaisaiConfigFlow(ConfigFlow, domain=DOMAIN):
             return await self.async_step_features()
         return self.async_show_form(
             step_id="profile",
-            data_schema=vol.Schema(
-                {vol.Required(CONF_PROFILE, default=DEFAULT_PROFILE): _profile_selector()}
-            ),
+            data_schema=vol.Schema({vol.Required(CONF_PROFILE, default=DEFAULT_PROFILE): _profile_selector()}),
         )
 
     async def async_step_features(self, user_input=None):

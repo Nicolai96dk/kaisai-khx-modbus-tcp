@@ -24,6 +24,31 @@ from .const import DOMAIN
 from .coordinator import KaisaiConfigEntry, KaisaiCoordinator
 from .entity import KaisaiEntity, KaisaiLocalConfigEntity
 from .faults import raw_fault_registers
+from .operation import (
+    COP_FLOW_BIN,
+    COP_MAX_BUCKET_HOURS,
+    COP_MIN_ENERGY,
+    COP_MIN_HOURS,
+    COP_OUTDOOR_BIN,
+    COP_SETTLE_MINUTES,
+    RAMP_STEP,
+)
+from .price import (
+    ADAPTIVE_CYCLE_DAYS,
+    ADAPTIVE_SETTLE_HOURS,
+    ADAPTIVE_WINDOW_HOURS,
+    BLOCK_HOURS,
+    COMFORT_MARGIN,
+    COP_BOOST_PENALTY,
+    HORIZON_HOURS,
+    LOSS_SAFETY_FACTOR,
+    MAX_BLOCKS,
+    MAX_FIT_ERROR,
+    MIN_BLOCKS,
+    OUTDOOR_SAFETY_MARGIN,
+    PRICE_PERIOD_SUPPORT,
+    UNFORECASTED_HORIZON,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -142,7 +167,11 @@ async def async_setup_entry(
     for description in DESCRIPTIONS:
         if description.key in _CONNECTION_KEYS and not coordinator.connection_diagnostics_enabled:
             continue
-        if description.key in _PERFORMANCE_KEYS and not coordinator.performance_diagnostics_enabled:
+        if (
+            description.key in _PERFORMANCE_KEYS
+            and not coordinator.performance_diagnostics_enabled
+            and not (description.key == "compressor_frequency" and coordinator.price_entity)
+        ):
             continue
         if description.key in coordinator.profile.registers or description.key in _VIRTUAL_KEYS:
             descriptions.append(description)
@@ -214,6 +243,33 @@ async def async_setup_entry(
                 ),
             ]
         )
+    if coordinator.price_entity:
+        for key, unit, decimals in PRICE_SENSORS:
+            entities.append(PriceSensor(coordinator, key, unit, decimals))
+        for key, value, unit in (
+            ("price_horizon", HORIZON_HOURS, "h"),
+            ("price_period_support", PRICE_PERIOD_SUPPORT * 100, "%"),
+            ("price_ramp_step", RAMP_STEP, "°C"),
+            ("price_cop_flow_bin", COP_FLOW_BIN, "°C"),
+            ("price_cop_outdoor_bin", COP_OUTDOOR_BIN, "°C"),
+            ("price_cop_min_hours", COP_MIN_HOURS, "h"),
+            ("price_cop_max_hours", COP_MAX_BUCKET_HOURS, "h"),
+            ("price_cop_min_energy", COP_MIN_ENERGY, "kWh"),
+            ("price_cop_settle_minutes", COP_SETTLE_MINUTES, "min"),
+            ("price_adaptive_cycle_days", ADAPTIVE_CYCLE_DAYS, "d"),
+            ("price_adaptive_window_hours", ADAPTIVE_WINDOW_HOURS, "h"),
+            ("price_adaptive_settle_hours", ADAPTIVE_SETTLE_HOURS, "h"),
+            ("price_min_observation", MIN_BLOCKS * BLOCK_HOURS, "h"),
+            ("price_model_history", MAX_BLOCKS * BLOCK_HOURS, "h"),
+            ("price_model_block", BLOCK_HOURS, "h"),
+            ("price_comfort_margin", COMFORT_MARGIN, "°C"),
+            ("price_cop_penalty", COP_BOOST_PENALTY * 100, "%"),
+            ("price_fit_error", MAX_FIT_ERROR * 100, "%"),
+            ("price_loss_safety_factor", LOSS_SAFETY_FACTOR, None),
+            ("price_outdoor_margin", OUTDOOR_SAFETY_MARGIN, "°C"),
+            ("price_unforecasted_horizon", UNFORECASTED_HORIZON, "h"),
+        ):
+            entities.append(AdaptiveRuleSensor(coordinator, key, value, unit))
     async_add_entities(entities)
 
 
@@ -456,3 +512,81 @@ class AdaptiveMeasurementSensor(KaisaiLocalConfigEntity, SensorEntity):
     @property
     def native_value(self) -> float | int | None:
         return getattr(self.coordinator.adaptive_learning, self._attribute)
+
+
+PRICE_SENSORS = (
+    ("price_status", None, None),
+    ("price_current", "DKK/kWh", 3),
+    ("price_current_period", "DKK/kWh", 3),
+    ("price_comparison_period", "DKK/kWh", 3),
+    ("price_requested_offset", "°C", 1),
+    ("price_condition_cop", None, 2),
+    ("price_baseline_cop", None, 2),
+    ("price_boosted_cop", None, 2),
+    ("price_comparison_cop", None, 2),
+    ("price_cop_ready_buckets", None, 0),
+    ("price_cop_observation_hours", "h", 1),
+    ("price_compressor_starts", None, 0),
+    ("price_compressor_starts_today", None, 0),
+    ("price_compressor_run_minutes", "min", 1),
+    ("price_compressor_last_run_minutes", "min", 1),
+    ("price_compressor_average_run_minutes", "min", 1),
+    ("price_compressor_completed_runs", None, 0),
+    ("price_estimated_cop", None, 2),
+    ("price_heat_cost", "DKK/kWh", 3),
+    ("price_thermal_capacity", "kWh/°C", 2),
+    ("price_heat_loss_coefficient", "kW/°C", 3),
+    ("price_heat_loss", "kW", 2),
+    ("price_stored_heat", "kWh", 2),
+    ("price_storage_capacity", "kWh", 2),
+    ("price_observation_hours", "h", 1),
+    ("price_offset", "°C", 1),
+    ("price_expected_saving", "%", 1),
+    ("price_saving_per_kwh", "DKK/kWh", 3),
+    ("price_cost_today", "DKK", 2),
+    ("price_cost_month", "DKK", 2),
+    ("price_timing_saving_today", "DKK", 2),
+    ("price_timing_saving_month", "DKK", 2),
+    ("price_cost_coverage_today", "h", 2),
+    ("price_cost_coverage_month", "h", 2),
+)
+
+
+class PriceSensor(KaisaiEntity, SensorEntity):
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, key, unit, decimals):
+        super().__init__(coordinator, key)
+        self._attr_translation_key = key
+        self._attr_native_unit_of_measurement = unit
+        self._attr_suggested_display_precision = decimals
+        if key == "price_status":
+            self._attr_device_class = SensorDeviceClass.ENUM
+            self._attr_options = [
+                "disabled",
+                "inactive",
+                "temperature_unavailable",
+                "invalid_comfort_band",
+                "comfort_priority",
+                "learning",
+                "adaptive_observation",
+                "prices_unavailable",
+                "reducing",
+                "preheating",
+                "normal",
+                "target_limit",
+                "missing_efficiency_configuration",
+                "write_error",
+                "compressor_unavailable",
+                "compressor_idle",
+                "compressor_settling",
+                "compressor_short_run",
+                "holding",
+                "ramping",
+            ]
+
+    @property
+    def native_value(self):
+        if self._key == "price_status":
+            return self.coordinator.price_decision.status
+        return self.coordinator.price_values.get(self._key)

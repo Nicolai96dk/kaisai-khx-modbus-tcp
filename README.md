@@ -139,7 +139,7 @@ When heating control is enabled, the device provides persistent configuration en
 - **Heat curve high limit** caps the calculated target (`35 °C` by default, range `10–50 °C`);
 - **Heat curve low limit** sets its floor (`20 °C` by default, range `10–50 °C`);
 - **Prediction horizon** selects `1–12` hours ahead (`8` by default);
-- **Indoor target temperature** selects `15–25 °C` (`21 °C` by default);
+- **Indoor target temperature** selects `15–27 °C` (`21 °C` by default);
 - **Indoor compensation factor** sets the water-target change per degree of room error outside the tolerance (`1.0` by default, range `0–3`);
 - **Indoor compensation limit** caps the magnitude of the room correction (`2 °C` by default, range `0–5 °C`);
 - **Indoor temperature tolerance** sets the room-error deadband (`0.3 °C` by default, range `0–1 °C`).
@@ -172,6 +172,86 @@ The **Heat curve status** sensor explains the selected and effective modes, reas
 On upgrading from the earlier bucket-based implementation, existing slider settings are preserved, but the separate bucket corrections are discarded because they cannot be uniquely converted into a single curve. The previous learned-correction and confidence entities are retired. Observations are kept in memory only, and the persisted learning state records aggregate counts and the last adjustment; a restart begins a fresh observation window. **Reset adaptive learning** clears learning observations and metadata, not the current configuration sliders or the Modbus state.
 
 If an hourly forecast is unavailable, predictive control falls back to the KHX ambient curve. If the indoor sensor is unavailable, indoor compensation is omitted. Adaptive learning pauses while the normal fallback continues. If no usable outdoor temperature remains, control is suspended and no write is sent.
+
+### Energy price optimization (optional)
+
+In **Advanced** setup or **Configure**, select the Energi Data Service electricity price sensor. The
+selector is limited to the EDS integration and the selected sensor can be replaced or cleared without
+reinstalling KAISAI. Only published timestamped `raw_today` and valid `raw_tomorrow` prices are used;
+hourly and quarter-hourly rates are supported. Danish kroner/øre rates are normalized to DKK/kWh.
+Configure EDS with the electricity taxes, tariffs and additional charges that you want included in the decision.
+
+An optional **Energy price optimization** switch (off by default) enables bounded heating-target
+adjustments on any automatic heating-curve mode, not Manual. Configure the indoor temperature sensor
+and the optional COP/SCOP electrical power meter and water flow calibration first. The optimizer
+needs at least 48 hours of valid measured space-heating observations, plus sufficient variation and
+model fit, before making adjustments. It estimates the building's usable thermal capacity and heat
+loss and compares upcoming heat costs using condition-specific measured space-heating COP when available. It does not
+turn the heat pump on/off, change DHW settings, or change the heat curve's high/low limits.
+Missing data or inadequate model evidence leaves the normal heating curve in charge.
+
+| Configuration slider | Default |
+| --- | --- |
+| Minimum room temperature | 20.7 °C |
+| Maximum room temperature | 21.3 °C |
+| Maximum heating target boost | +2 °C |
+| Maximum heating target reduction | −2 °C |
+| Minimum expected saving per shifted kWh | 10% |
+| Price comparison period | 2 hours |
+| Price adjustment interval | 30 minutes |
+| Minimum adjustment direction duration | 60 minutes |
+| Minimum observed compressor run before price adjustment | 20 minutes |
+
+The comfort band must include the configured indoor target. Price shifting prioritizes the selected
+temperature band and uses an additional safety margin, estimated heat loss and a conservative
+cool-down prediction. The existing heat curve remains responsible for heating comfort; a supply
+target adjustment cannot guarantee a particular room temperature, especially with underfloor heating.
+Adaptive curve learning pauses during price shifts and for 12 hours afterward to avoid learning from
+intentional preheating/reduction. When both features are enabled, a 72-hour clean observation window
+is reserved every 14 days so frequent price shifting cannot indefinitely prevent adaptive learning.
+The separate thermal model continues observing valid measurements.
+
+Price decisions compare complete multi-hour periods using duration-weighted EDS prices; at least
+75% of each comparison period must support the same direction of price difference, so an isolated
+cheap or expensive quarter-hour is insufficient. New shifts are avoided near the end of a period.
+The price offset changes by nominal 0.5 °C steps (or one controller step if larger), at most once
+per configured adjustment interval. Reversals pass through zero and respect the configured minimum
+direction duration. Comfort limits, lack of safe evidence for a reduction, missing data, disabled
+or inactive control bypass the hold immediately. The ordinary weather/room-compensated curve is
+not artificially slowed.
+
+The integration observes compressor frequency, falling back to the available compressor output bit.
+It never starts or stops the compressor directly. Price adjustments wait until a natural compressor
+run has lasted the configured minimum, and pause after a verified short run for the direction
+duration. This helps avoid short cycling but cannot guarantee a minimum compressor on/off time:
+the heat pump firmware remains responsible for compressor protection and modulation.
+Observed starts (total and today), current observed run duration, last complete run, average
+complete run duration, and completed-run count are exposed. These are all-mode measurements;
+only verified transitions are counted, so restarts, invalid readings and communication gaps
+do not create artificial starts or completed runs. Totals persist, while live run observations
+restart without assuming continuity.
+
+COP learning uses measured electrical and thermal energy during valid space-heating operation,
+after 15 minutes of stable valid readings. It groups actual leaving-water temperature in 2 °C
+intervals and outdoor temperature in 5 °C intervals, requiring at least 2 hours and 1 kWh of
+electricity in a condition before using its COP. The comparison estimates COP at the baseline
+and boosted supply temperature and forecast outdoor conditions where measured buckets exist;
+otherwise it uses the recent measured COP and a conservative boost penalty. The learned
+condition map survives restarts; it is reset when the indoor/efficiency calibration changes.
+These are empirical estimates, not a manufacturer's compressor performance map.
+
+Diagnostic sensors expose the current price, estimated COP and price per kWh of heat, thermal capacity,
+heat loss, usable stored heat, observation history, estimated price offset, prospective savings per
+shifted kWh and the fixed evidence/safety parameters. Estimated actual space-heating cost today and
+this month uses measured electrical power and EDS rates only for covered space-heating intervals;
+coverage hours are shown separately. Timing savings compare that cost against spreading the same
+electricity evenly over those same covered intervals. This is a reference comparison, not a measured
+saving attributable to the optimizer and not a prediction of the utility bill.
+The thermal model, price settings and measured cost/reference totals survive reloads and restarts.
+Changing the price source resets cost/reference totals; changing the indoor or efficiency calibration
+resets the model and totals. No solar, battery or domestic hot water optimization is performed.
+
+
 
 The integration writes the calculated value only when an automatic mode is selected, the heat pump is powered on, and its operating mode is **Heating**. It writes again only when the rounded calculated target differs from the target read from the controller. Manual changes made while an automatic mode is enabled can therefore be replaced on the next update. Selecting **Manual** stops automatic writes and leaves the latest target unchanged.
 

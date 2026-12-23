@@ -115,6 +115,19 @@ async def async_setup_entry(
                 ),
             ]
         )
+    if coordinator.price_entity and coordinator.control_enabled and coordinator.heating_enabled:
+        for setting, low, high, step, unit in (
+            ("price_room_min", INDOOR_TARGET_MIN, INDOOR_TARGET_MAX, 0.1, "°C"),
+            ("price_room_max", INDOOR_TARGET_MIN, INDOOR_TARGET_MAX, 0.1, "°C"),
+            ("price_max_boost", 0, 5, 0.5, "°C"),
+            ("price_max_reduction", 0, 5, 0.5, "°C"),
+            ("price_min_saving", 0, 100, 1, "%"),
+            ("price_period_hours", 1, 4, 1, "h"),
+            ("price_ramp_interval_minutes", 15, 120, 5, "min"),
+            ("price_direction_hold_minutes", 30, 180, 15, "min"),
+            ("price_min_run_minutes", 10, 60, 5, "min"),
+        ):
+            entities.append(HeatCurveNumber(coordinator, setting, setting, low, high, step, unit=unit))
     async_add_entities(entities)
 
 

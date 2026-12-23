@@ -50,12 +50,14 @@
           "scan_interval": "Polling interval",
           "current_temperature_register": "Current temperature source",
           "weather_entity": "Hourly weather forecast",
-          "indoor_temperature_entity": "Indoor temperature sensor"
+          "indoor_temperature_entity": "Indoor temperature sensor",
+          "price_entity": "Energy Data Service price sensor"
         },
         "data_description": {
           "scan_interval": "Seconds between polls (5-300).",
           "weather_entity": "Optional. Must support hourly forecasts for predictive modes.",
-          "indoor_temperature_entity": "Optional. Used by Predictive + indoor compensation and required for Adaptive learning."
+          "indoor_temperature_entity": "Optional. Used by Predictive + indoor compensation and required for Adaptive learning.",
+          "price_entity": "Optional. Select the Energi Data Service sensor with published raw_today/raw_tomorrow prices in Danish kroner or øre. Can be changed or cleared in Configure."
         }
       },
       "efficiency": {
@@ -126,12 +128,14 @@
           "scan_interval": "Polling interval",
           "current_temperature_register": "Current temperature source",
           "weather_entity": "Hourly weather forecast",
-          "indoor_temperature_entity": "Indoor temperature sensor"
+          "indoor_temperature_entity": "Indoor temperature sensor",
+          "price_entity": "Energy Data Service price sensor"
         },
         "data_description": {
           "scan_interval": "Seconds between polls (5-300).",
           "weather_entity": "Optional. Must support hourly forecasts for predictive modes.",
-          "indoor_temperature_entity": "Optional. Used by Predictive + indoor compensation and required for Adaptive learning."
+          "indoor_temperature_entity": "Optional. Used by Predictive + indoor compensation and required for Adaptive learning.",
+          "price_entity": "Optional. Select the Energi Data Service sensor with published raw_today/raw_tomorrow prices in Danish kroner or øre. Can be changed or cleared in Configure."
         }
       },
       "efficiency": {
@@ -161,6 +165,9 @@
     "switch": {
       "power": {
         "name": "Power"
+      },
+      "price_optimization": {
+        "name": "Energy price optimization"
       }
     },
     "button": {
@@ -213,6 +220,33 @@
       },
       "indoor_temperature_tolerance": {
         "name": "Indoor temperature tolerance"
+      },
+      "price_room_min": {
+        "name": "Price optimization minimum room temperature"
+      },
+      "price_room_max": {
+        "name": "Price optimization maximum room temperature"
+      },
+      "price_max_boost": {
+        "name": "Price optimization maximum supply boost"
+      },
+      "price_max_reduction": {
+        "name": "Price optimization maximum supply reduction"
+      },
+      "price_min_saving": {
+        "name": "Price optimization minimum expected saving"
+      },
+      "price_period_hours": {
+        "name": "Price comparison period"
+      },
+      "price_ramp_interval_minutes": {
+        "name": "Price adjustment interval"
+      },
+      "price_direction_hold_minutes": {
+        "name": "Minimum adjustment direction duration"
+      },
+      "price_min_run_minutes": {
+        "name": "Minimum observed compressor run before price adjustment"
       }
     },
     "binary_sensor": {
@@ -363,6 +397,193 @@
       },
       "adaptive_response_gain": {
         "name": "Adaptive estimated response gain"
+      },
+      "price_status": {
+        "name": "Price optimization status",
+        "state": {
+          "disabled": "Disabled",
+          "inactive": "Inactive",
+          "temperature_unavailable": "Temperature unavailable",
+          "invalid_comfort_band": "Invalid comfort band",
+          "comfort_priority": "Comfort priority",
+          "learning": "Learning",
+          "prices_unavailable": "Prices unavailable",
+          "reducing": "Reducing",
+          "preheating": "Preheating",
+          "normal": "Normal",
+          "target_limit": "Target limit",
+          "missing_efficiency_configuration": "Missing efficiency configuration",
+          "write_error": "Write error",
+          "adaptive_observation": "Adaptive observation window",
+          "compressor_unavailable": "Compressor data unavailable",
+          "compressor_idle": "Waiting for normal compressor start",
+          "compressor_settling": "Waiting for stable compressor run",
+          "holding": "Holding price target adjustment",
+          "ramping": "Gradually changing price target adjustment",
+          "compressor_short_run": "Paused after short compressor run"
+        }
+      },
+      "price_current": {
+        "name": "Electricity price"
+      },
+      "price_estimated_cop": {
+        "name": "Price optimization estimated COP"
+      },
+      "price_heat_cost": {
+        "name": "Estimated heat price"
+      },
+      "price_thermal_capacity": {
+        "name": "Estimated building thermal capacity"
+      },
+      "price_heat_loss_coefficient": {
+        "name": "Estimated building heat loss coefficient"
+      },
+      "price_heat_loss": {
+        "name": "Estimated building heat loss"
+      },
+      "price_stored_heat": {
+        "name": "Estimated stored heat"
+      },
+      "price_storage_capacity": {
+        "name": "Estimated usable heat storage capacity"
+      },
+      "price_observation_hours": {
+        "name": "Thermal model observation hours"
+      },
+      "price_offset": {
+        "name": "Calculated price target offset"
+      },
+      "price_expected_saving": {
+        "name": "Estimated heat shifting saving"
+      },
+      "price_cost_today": {
+        "name": "Estimated space heating cost today"
+      },
+      "price_cost_month": {
+        "name": "Estimated space heating cost this month"
+      },
+      "price_cost_coverage_today": {
+        "name": "Space heating price coverage today"
+      },
+      "price_cost_coverage_month": {
+        "name": "Space heating price coverage this month"
+      },
+      "price_saving_per_kwh": {
+        "name": "Estimated saving per shifted kWh of heat"
+      },
+      "price_horizon": {
+        "name": "Price optimization lookahead"
+      },
+      "price_min_observation": {
+        "name": "Minimum thermal observation period"
+      },
+      "price_model_history": {
+        "name": "Maximum thermal observation history"
+      },
+      "price_model_block": {
+        "name": "Thermal observation block duration"
+      },
+      "price_comfort_margin": {
+        "name": "Price optimization comfort safety margin"
+      },
+      "price_cop_penalty": {
+        "name": "Preheating COP safety penalty"
+      },
+      "price_fit_error": {
+        "name": "Maximum thermal model fit error"
+      },
+      "price_loss_safety_factor": {
+        "name": "Heat loss safety factor"
+      },
+      "price_outdoor_margin": {
+        "name": "Outdoor temperature safety margin"
+      },
+      "price_unforecasted_horizon": {
+        "name": "Maximum reduction lookahead without weather forecast"
+      },
+      "price_timing_saving_today": {
+        "name": "Estimated timing savings today (even-use reference)"
+      },
+      "price_timing_saving_month": {
+        "name": "Estimated timing savings this month (even-use reference)"
+      },
+      "price_adaptive_cycle_days": {
+        "name": "Adaptive clean observation cycle"
+      },
+      "price_adaptive_window_hours": {
+        "name": "Adaptive clean observation window"
+      },
+      "price_adaptive_settle_hours": {
+        "name": "Adaptive settling time after price shift"
+      },
+      "price_current_period": {
+        "name": "Current price period average"
+      },
+      "price_comparison_period": {
+        "name": "Comparison price period average"
+      },
+      "price_requested_offset": {
+        "name": "Requested price target offset"
+      },
+      "price_condition_cop": {
+        "name": "Learned COP at measured outdoor and flow temperature"
+      },
+      "price_cop_ready_buckets": {
+        "name": "COP conditions with sufficient observations"
+      },
+      "price_cop_observation_hours": {
+        "name": "COP operating condition observation hours"
+      },
+      "price_compressor_starts": {
+        "name": "Observed compressor starts"
+      },
+      "price_compressor_starts_today": {
+        "name": "Observed compressor starts today"
+      },
+      "price_compressor_run_minutes": {
+        "name": "Observed current compressor run duration"
+      },
+      "price_compressor_last_run_minutes": {
+        "name": "Last complete compressor run duration"
+      },
+      "price_compressor_average_run_minutes": {
+        "name": "Average complete compressor run duration"
+      },
+      "price_compressor_completed_runs": {
+        "name": "Observed complete compressor runs"
+      },
+      "price_period_support": {
+        "name": "Minimum price period consistency"
+      },
+      "price_ramp_step": {
+        "name": "Nominal price target adjustment step"
+      },
+      "price_cop_flow_bin": {
+        "name": "COP flow temperature interval"
+      },
+      "price_cop_outdoor_bin": {
+        "name": "COP outdoor temperature interval"
+      },
+      "price_cop_min_hours": {
+        "name": "Minimum COP condition observation hours"
+      },
+      "price_cop_min_energy": {
+        "name": "Minimum COP condition observed electricity"
+      },
+      "price_cop_settle_minutes": {
+        "name": "COP steady operation observation delay"
+      },
+      "price_cop_max_hours": {
+        "name": "COP condition observation history limit"
+      },
+      "price_baseline_cop": {
+        "name": "Estimated COP at normal heating target"
+      },
+      "price_boosted_cop": {
+        "name": "Estimated COP at boosted heating target"
+      },
+      "price_comparison_cop": {
+        "name": "Estimated COP during comparison price period"
       }
     }
   },

@@ -44,6 +44,7 @@ def test_hacs_and_translation_metadata() -> None:
         "current_temperature_register",
         "weather_entity",
         "indoor_temperature_entity",
+        "price_entity",
     }
     for flow_type in ("config", "options"):
         assert set(strings[flow_type]["step"]["efficiency"]["data"]) == {
@@ -146,8 +147,9 @@ def test_release_versions_match() -> None:
     manifest = json.loads((ROOT / "custom_components/kaisai_khx/manifest.json").read_text())
     const_source = (ROOT / "custom_components/kaisai_khx/const.py").read_text()
     release_workflow = (ROOT / ".github/workflows/release.yml").read_text()
-    assert manifest["version"] == "0.8.0"
-    assert 'VERSION = "0.8.0"' in const_source
+    version = manifest["version"]
+    assert f'VERSION = "{version}"' in const_source
+    assert f"## {version} — " in (ROOT / "CHANGELOG.md").read_text()
     assert '--title "${GITHUB_REF_NAME}"' in release_workflow
 
 

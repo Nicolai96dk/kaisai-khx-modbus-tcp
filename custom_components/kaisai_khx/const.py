@@ -4,7 +4,7 @@ from homeassistant.const import Platform
 
 DOMAIN = "kaisai_khx"
 NAME = "Kaisai KHX Modbus TCP"
-VERSION = "0.8.0"
+VERSION = "0.9.0-beta.1"
 PLATFORMS = [
     Platform.BUTTON,
     Platform.CLIMATE,
@@ -43,6 +43,7 @@ CONF_TIMEOUT = "timeout"
 CONF_MESSAGE_SPACING = "message_spacing"
 CONF_CURRENT_TEMP_KEY = "current_temperature_register"
 CONF_WEATHER_ENTITY = "weather_entity"
+CONF_PRICE_ENTITY = "price_entity"
 CONF_INDOOR_TEMPERATURE_ENTITY = "indoor_temperature_entity"
 CONF_CUSTOM_REGISTERS = "custom_registers"
 

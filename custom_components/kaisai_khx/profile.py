@@ -297,9 +297,7 @@ _COMMON_REGISTERS: dict[str, RegisterDefinition] = {
     ),
     # The manual labels 2013 as DIGI1, but real KHX-09PY1 values use the
     # controller's 0.1 C temperature representation (206 == 20.6 C).
-    "calculated_temperature": _temp(
-        "calculated_temperature", 2013, "Calculated current temperature", optional=True
-    ),
+    "calculated_temperature": _temp("calculated_temperature", 2013, "Calculated current temperature", optional=True),
     "compensated_temperature": _temp("compensated_temperature", 2014, "Compensated current temperature", optional=True),
     "output_states": RegisterDefinition(
         "output_states", 2019, "Output states", data_type=DataType.BITFIELD, optional=True
@@ -484,6 +482,7 @@ def profile_for_capabilities(
     max_outlet_diagnostic_enabled: bool = False,
     debug_diagnostics_enabled: bool = False,
     efficiency_enabled: bool = False,
+    price_optimization_enabled: bool = False,
 ) -> RegisterProfile:
     """Return the model profile filtered to the selected user features."""
     disabled: set[str] = set()
@@ -513,8 +512,10 @@ def profile_for_capabilities(
                 "fan_2_speed",
             }
         )
+    if price_optimization_enabled:
+        disabled.discard("compressor_frequency")
     all_io_bits = io_diagnostics_enabled or debug_diagnostics_enabled
-    if not (all_io_bits or efficiency_enabled):
+    if not (all_io_bits or efficiency_enabled or price_optimization_enabled):
         disabled.update({"output_states", "input_states"})
     if not (max_outlet_diagnostic_enabled or debug_diagnostics_enabled):
         disabled.add("maximum_water_outlet_temperature")
@@ -523,8 +524,14 @@ def profile_for_capabilities(
         {key: definition for key, definition in profile.registers.items() if key not in disabled}
     )
     bits = tuple(
-        definition for definition in profile.bits
-        if definition.register in registers and (all_io_bits or definition.key in CIRCULATION_BITS)
+        definition
+        for definition in profile.bits
+        if definition.register in registers
+        and (
+            all_io_bits
+            or definition.key in CIRCULATION_BITS
+            or (price_optimization_enabled and definition.key == "compressor_running")
+        )
     )
     current_temperature_key = profile.current_temperature_key
     if current_temperature_key not in registers:

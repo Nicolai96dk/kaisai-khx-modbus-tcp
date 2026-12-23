@@ -214,3 +214,17 @@ def test_profile_diagnostics_are_json_serializable() -> None:
     encoded = json.dumps(BUILTIN_PROFILES[KHX_16_PROFILE_ID].to_dict())
     assert '"model": "KHX-16PY3"' in encoded
     assert '"effective_scale": 0.1' in encoded
+
+
+def test_price_optimization_keeps_compressor_observation_without_other_diagnostics():
+    profile = profile_for_capabilities(
+        BUILTIN_PROFILES[KHX_09_PROFILE_ID],
+        dhw_enabled=False,
+        performance_diagnostics_enabled=False,
+        io_diagnostics_enabled=False,
+        price_optimization_enabled=True,
+    )
+    assert "compressor_frequency" in profile.registers
+    assert "output_states" in profile.registers
+    assert "compressor_running" in {bit.key for bit in profile.bits}
+    assert "fan_1_speed" not in profile.registers

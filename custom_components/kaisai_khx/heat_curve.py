@@ -31,6 +31,16 @@ type HeatCurveSetting = Literal[
     "indoor_compensation_factor",
     "indoor_compensation_limit",
     "indoor_temperature_tolerance",
+    "price_enabled",
+    "price_room_min",
+    "price_room_max",
+    "price_max_boost",
+    "price_max_reduction",
+    "price_min_saving",
+    "price_period_hours",
+    "price_ramp_interval_minutes",
+    "price_direction_hold_minutes",
+    "price_min_run_minutes",
 ]
 
 DEFAULT_HEAT_CURVE_MODE: Final = HeatCurveMode.MANUAL
@@ -47,7 +57,7 @@ HEAT_CURVE_CURVE_MAX: Final = 1.0
 PREDICTION_HORIZON_MIN: Final = 1
 PREDICTION_HORIZON_MAX: Final = 12
 INDOOR_TARGET_MIN: Final = 15.0
-INDOOR_TARGET_MAX: Final = 25.0
+INDOOR_TARGET_MAX: Final = 27.0
 INDOOR_CORRECTION_FACTOR: Final = 1.0
 INDOOR_CORRECTION_LIMIT: Final = 2.0
 INDOOR_FACTOR_MAX: Final = 3.0
@@ -78,6 +88,16 @@ class HeatCurveSettings:
     indoor_compensation_factor: float = INDOOR_CORRECTION_FACTOR
     indoor_compensation_limit: float = INDOOR_CORRECTION_LIMIT
     indoor_temperature_tolerance: float = 0.3
+    price_enabled: bool = False
+    price_room_min: float = 20.7
+    price_room_max: float = 21.3
+    price_max_boost: float = 2.0
+    price_max_reduction: float = 2.0
+    price_min_saving: float = 10.0
+    price_period_hours: float = 2.0
+    price_ramp_interval_minutes: float = 30.0
+    price_direction_hold_minutes: float = 60.0
+    price_min_run_minutes: float = 20.0
 
     @property
     def enabled(self) -> bool:
@@ -106,6 +126,16 @@ class HeatCurveSettings:
                 indoor_compensation_factor=float(stored.get("indoor_compensation_factor", INDOOR_CORRECTION_FACTOR)),
                 indoor_compensation_limit=float(stored.get("indoor_compensation_limit", INDOOR_CORRECTION_LIMIT)),
                 indoor_temperature_tolerance=float(stored.get("indoor_temperature_tolerance", 0.3)),
+                price_enabled=stored.get("price_enabled") is True,
+                price_room_min=float(stored.get("price_room_min", 20.7)),
+                price_room_max=float(stored.get("price_room_max", 21.3)),
+                price_max_boost=float(stored.get("price_max_boost", 2.0)),
+                price_max_reduction=float(stored.get("price_max_reduction", 2.0)),
+                price_min_saving=float(stored.get("price_min_saving", 10.0)),
+                price_period_hours=float(stored.get("price_period_hours", 2)),
+                price_ramp_interval_minutes=float(stored.get("price_ramp_interval_minutes", 30)),
+                price_direction_hold_minutes=float(stored.get("price_direction_hold_minutes", 60)),
+                price_min_run_minutes=float(stored.get("price_min_run_minutes", 20)),
             )
             settings.validate()
         except (TypeError, ValueError):
@@ -125,6 +155,16 @@ class HeatCurveSettings:
             "indoor_compensation_factor": self.indoor_compensation_factor,
             "indoor_compensation_limit": self.indoor_compensation_limit,
             "indoor_temperature_tolerance": self.indoor_temperature_tolerance,
+            "price_enabled": self.price_enabled,
+            "price_room_min": self.price_room_min,
+            "price_room_max": self.price_room_max,
+            "price_max_boost": self.price_max_boost,
+            "price_max_reduction": self.price_max_reduction,
+            "price_min_saving": self.price_min_saving,
+            "price_period_hours": self.price_period_hours,
+            "price_ramp_interval_minutes": self.price_ramp_interval_minutes,
+            "price_direction_hold_minutes": self.price_direction_hold_minutes,
+            "price_min_run_minutes": self.price_min_run_minutes,
         }
 
     def validate(self) -> None:
@@ -142,7 +182,7 @@ class HeatCurveSettings:
         if not PREDICTION_HORIZON_MIN <= self.prediction_horizon <= PREDICTION_HORIZON_MAX:
             raise ValueError("Prediction horizon must be between 1 and 12 hours")
         if not isfinite(self.indoor_target) or not INDOOR_TARGET_MIN <= self.indoor_target <= INDOOR_TARGET_MAX:
-            raise ValueError("Indoor target must be between 15 and 25 °C")
+            raise ValueError("Indoor target must be between 15 and 27 °C")
 
         if (
             not isfinite(self.indoor_compensation_factor)
@@ -155,10 +195,27 @@ class HeatCurveSettings:
         if not isfinite(self.indoor_temperature_tolerance) or not 0 <= self.indoor_temperature_tolerance <= 1:
             raise ValueError("Indoor temperature tolerance must be between 0 and 1")
 
+        if not INDOOR_TARGET_MIN <= self.price_room_min <= self.price_room_max <= INDOOR_TARGET_MAX:
+            raise ValueError("Invalid price comfort limits")
+        if not all(0 <= v <= 5 for v in (self.price_max_boost, self.price_max_reduction)):
+            raise ValueError("Invalid price offsets")
+        if not 0 <= self.price_min_saving <= 100:
+            raise ValueError("Invalid minimum savings")
+        if not 1 <= self.price_period_hours <= 4 or self.price_period_hours % 1:
+            raise ValueError("Invalid price period")
+        if not 15 <= self.price_ramp_interval_minutes <= 120:
+            raise ValueError("Invalid price ramp interval")
+        if not 30 <= self.price_direction_hold_minutes <= 180:
+            raise ValueError("Invalid direction hold")
+        if not 10 <= self.price_min_run_minutes <= 60:
+            raise ValueError("Invalid compressor observation interval")
+
     def with_value(self, setting: HeatCurveSetting, value: str | float) -> HeatCurveSettings:
         """Return settings with one validated value changed."""
         if setting == "mode":
             updated = replace(self, mode=HeatCurveMode(value))
+        elif setting == "price_enabled":
+            updated = replace(self, price_enabled=bool(value))
         else:
             numeric = float(value)
             if setting == "curve":
@@ -234,6 +291,20 @@ def calculate_heat_curve(
         target=round(target, 4),
         effective_low=round(effective_low, 4),
         effective_high=round(effective_high, 4),
+    )
+
+
+def apply_price_offset(base: HeatCurveCalculation, offset: float, step: float) -> HeatCurveCalculation:
+    """Adjust the already-aligned base target, never round past the requested offset."""
+    if not isfinite(offset) or step <= 0:
+        return base
+    steps = floor(abs(offset) / step + 1e-9)
+    requested = base.target + (steps if offset >= 0 else -steps) * step
+    low = base.target + ceil((base.effective_low - base.target) / step - 1e-9) * step
+    high = base.target + floor((base.effective_high - base.target) / step + 1e-9) * step
+    target = min(high, max(low, requested))
+    return HeatCurveCalculation(
+        round(base.target + offset, 4), round(target, 4), base.effective_low, base.effective_high
     )
 
 

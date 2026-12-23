@@ -96,7 +96,7 @@ def test_heat_curve_rejects_invalid_limits() -> None:
         ("prediction_horizon", 13),
         ("prediction_horizon", 8.5),
         ("indoor_target", 14.9),
-        ("indoor_target", 25.1),
+        ("indoor_target", 27.1),
     ],
 )
 def test_heat_curve_rejects_values_outside_safety_ranges(setting, value) -> None:
@@ -162,3 +162,40 @@ def test_heat_curve_writes_only_for_a_changed_active_target() -> None:
     assert not heat_curve_target_needs_write(30.0, 30.0)
     assert heat_curve_target_needs_write(29.5, 30.0)
     assert heat_curve_target_needs_write(None, 30.0)
+
+
+def test_indoor_target_and_price_comfort_band_allow_27_celsius():
+    settings = HeatCurveSettings().with_value("indoor_target", 27)
+    settings = settings.with_value("price_room_max", 27)
+    assert settings.indoor_target == settings.price_room_max == 27
+    assert HeatCurveSettings.from_dict(settings.as_dict()) == settings
+    with pytest.raises(ValueError):
+        settings.with_value("price_room_max", 27.1)
+
+
+def test_price_offset_cannot_jump_an_extra_register_step_at_rounding_ties():
+    from custom_components.kaisai_khx.heat_curve import apply_price_offset, calculate_heat_curve
+
+    settings = HeatCurveSettings(starting_point=30.25)
+    base = calculate_heat_curve(settings, 0, step=0.5)
+    assert base.target == 30
+    assert apply_price_offset(base, 0.5, 0.5).target == 30.5
+    assert apply_price_offset(base, -0.5, 0.5).target == 29.5
+    assert apply_price_offset(base, 0.25, 0.5).target == 30
+    assert apply_price_offset(base, 50, 0.5).target == settings.high_limit
+
+
+def test_new_price_control_settings_are_persistent_and_validated():
+    settings = HeatCurveSettings().with_value("price_period_hours", 3)
+    settings = settings.with_value("price_ramp_interval_minutes", 45)
+    settings = settings.with_value("price_direction_hold_minutes", 90)
+    settings = settings.with_value("price_min_run_minutes", 25)
+    assert HeatCurveSettings.from_dict(settings.as_dict()) == settings
+    for key, invalid in (
+        ("price_period_hours", 1.5),
+        ("price_ramp_interval_minutes", 0),
+        ("price_direction_hold_minutes", 0),
+        ("price_min_run_minutes", 0),
+    ):
+        with pytest.raises(ValueError):
+            settings.with_value(key, invalid)

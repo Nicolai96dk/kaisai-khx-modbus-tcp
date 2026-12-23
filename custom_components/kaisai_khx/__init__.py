@@ -33,6 +33,7 @@ from .const import (
     CONF_MAX_OUTLET_DIAGNOSTIC,
     CONF_PERFORMANCE_DIAGNOSTICS,
     CONF_POWER_STATE_READBACK,
+    CONF_PRICE_ENTITY,
     CONF_PROFILE,
     CONF_TIMEOUT,
     CONF_UNIT_ID,
@@ -49,6 +50,7 @@ from .coordinator import KaisaiConfigEntry, KaisaiCoordinator
 from .efficiency import EFFICIENCY_STORAGE_VERSION, EfficiencyTracker, efficiency_storage_key
 from .heat_curve import HEAT_CURVE_STORAGE_VERSION, heat_curve_storage_key
 from .models import GENERIC_PROFILE_ID
+from .price import price_storage_key
 from .profile import get_builtin_profile, profile_for_capabilities, profile_with_overrides
 
 
@@ -85,9 +87,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: KaisaiConfigEntry) -> bo
         profile = get_builtin_profile(selected_profile)
         profile = replace(
             profile,
-            current_temperature_key=entry.options.get(
-                CONF_CURRENT_TEMP_KEY, DEFAULT_CURRENT_TEMP_KEY
-            ),
+            current_temperature_key=entry.options.get(CONF_CURRENT_TEMP_KEY, DEFAULT_CURRENT_TEMP_KEY),
         )
     efficiency = None
     if entry.options.get(CONF_EFFICIENCY, False):
@@ -103,14 +103,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: KaisaiConfigEntry) -> bo
         cooling_enabled=entry.options.get(CONF_COOLING, True),
         power_state_readback_enabled=entry.options.get(CONF_POWER_STATE_READBACK, True),
         fault_monitoring_enabled=(
-            entry.options.get(CONF_FAULT_MONITORING, True)
-            or entry.options.get(CONF_INDIVIDUAL_FAULTS, False)
+            entry.options.get(CONF_FAULT_MONITORING, True) or entry.options.get(CONF_INDIVIDUAL_FAULTS, False)
         ),
         performance_diagnostics_enabled=entry.options.get(CONF_PERFORMANCE_DIAGNOSTICS, True),
         io_diagnostics_enabled=entry.options.get(CONF_IO_DIAGNOSTICS, False),
         max_outlet_diagnostic_enabled=entry.options.get(CONF_MAX_OUTLET_DIAGNOSTIC, False),
         debug_diagnostics_enabled=entry.options.get(CONF_DEBUG_DIAGNOSTICS, False),
         efficiency_enabled=efficiency is not None,
+        price_optimization_enabled=bool(entry.options.get(CONF_PRICE_ENTITY)),
     )
     device = KaisaiKhxDevice(connection.for_unit(entry.data.get(CONF_UNIT_ID, DEFAULT_UNIT_ID)), profile)
     coordinator = KaisaiCoordinator(hass, entry, connection, device, profile)
@@ -118,6 +118,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: KaisaiConfigEntry) -> bo
     await coordinator.async_load_heat_curve()
     if efficiency is not None:
         await coordinator.async_load_efficiency(efficiency)
+    await coordinator.async_load_price()
     await coordinator.async_config_entry_first_refresh()
     entity_registry = er.async_get(hass)
     if old_heat_curve_switch := entity_registry.async_get_entity_id(
@@ -128,6 +129,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: KaisaiConfigEntry) -> bo
         entity_registry.async_remove(old_heat_curve_switch)
     if coordinator.efficiency is not None:
         entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, coordinator.async_finish_efficiency))
+    if coordinator.price_entity:
+        entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, coordinator.async_finish_price))
     for obsolete in ("learned_correction", "adaptive_learning_confidence"):
         if entity_id := entity_registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_{obsolete}"):
             entity_registry.async_remove(entity_id)
@@ -142,6 +145,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: KaisaiConfigEntry) -> b
     await entry.runtime_data.async_flush_adaptive_learning()
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
+    await entry.runtime_data.async_finish_price()
     await entry.runtime_data.async_finish_efficiency()
     return True
 
@@ -161,6 +165,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
             ADAPTIVE_STORAGE_VERSION,
             adaptive_storage_key(entry.entry_id),
         ).async_remove()
+    await Store[dict[str, object]](hass, 1, price_storage_key(entry.entry_id)).async_remove()
     await Store[dict[str, object]](
         hass, EFFICIENCY_STORAGE_VERSION, efficiency_storage_key(entry.entry_id)
     ).async_remove()

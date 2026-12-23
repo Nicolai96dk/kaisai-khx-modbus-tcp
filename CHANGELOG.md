@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here.
 
+## 0.9.0-beta.1 — 2026-12-23
+
+**Pre-release:** price optimization is opt-in and has not yet been validated on a physical heat pump.
+
+- Raised the indoor target and price comfort slider upper limits to 27 °C.
+
+- Added optional Energi Data Service price sensor selection in Advanced setup and Configure.
+- Added opt-in price optimization for automatic heating curves with independent user comfort and adjustment sliders, unchanged heat-curve high/low limits and no DHW or power-switch control.
+- Added persistent thermal capacity and heat-loss learning, price and cost diagnostics, and clearly labeled timing savings against an even-use reference.
+- Added conservative comfort checks, published hourly/quarter-hourly price handling and periodic clean adaptive observation windows.
+- Compare sustained multi-hour price periods, ramp price offsets gradually, and avoid rapid reversals or discretionary changes during short compressor runs.
+- Added persistent observed compressor-start/run-duration diagnostics and learned COP by outdoor and leaving-water temperature; use learned conditions in price comparisons when evidence is sufficient.
+
 ## 0.8.0 — 2026-12-23
 
 - Simplified Heat curve status attributes: retained decision, fallback, limiting, write and learning-adjustment details while removing duplicate slider and sensor values.

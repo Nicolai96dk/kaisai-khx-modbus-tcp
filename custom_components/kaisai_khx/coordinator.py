@@ -39,12 +39,16 @@ from .const import (
     CONF_COOLING,
     CONF_DEBUG_DIAGNOSTICS,
     CONF_DHW,
+    CONF_EFFICIENCY,
+    CONF_EFFICIENCY_FLOW,
+    CONF_EFFICIENCY_POWER_SENSOR,
     CONF_FAULT_MONITORING,
     CONF_HEATING,
     CONF_INDIVIDUAL_FAULTS,
     CONF_INDOOR_TEMPERATURE_ENTITY,
     CONF_PERFORMANCE_DIAGNOSTICS,
     CONF_POWER_SWITCH,
+    CONF_PRICE_ENTITY,
     CONF_SCAN_INTERVAL,
     CONF_WEATHER_ENTITY,
     DEFAULT_SCAN_INTERVAL,
@@ -67,12 +71,29 @@ from .heat_curve import (
     HeatCurveMode,
     HeatCurveSetting,
     HeatCurveSettings,
+    apply_price_offset,
     calculate_heat_curve,
     heat_curve_storage_key,
     heat_curve_target_needs_write,
     indoor_temperature_correction,
     predictive_temperature,
     valid_temperature,
+)
+from .operation import CompressorMonitor, CopMap, PriceRamp
+from .price import (
+    ADAPTIVE_SETTLE_HOURS,
+    ADAPTIVE_WINDOW_HOURS,
+    COMFORT_MARGIN,
+    HeatingCost,
+    PriceDecision,
+    ThermalModel,
+    adaptive_observation_window,
+    decide,
+    finite,
+    parse_prices,
+    price_periods,
+    price_storage_key,
+    upcoming,
 )
 from .profile import RegisterProfile
 
@@ -117,6 +138,18 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._last_efficiency_checkpoint = time.monotonic()
         self.heat_curve = HeatCurveSettings()
+        self.price_model = ThermalModel()
+        self.compressor_monitor = CompressorMonitor()
+        self.cop_map = CopMap()
+        self.price_ramp = PriceRamp()
+        self.price_cost = HeatingCost()
+        self.price_values: dict[str, Any] = {}
+        self.price_slots = []
+        self.price_decision = PriceDecision("disabled")
+        self.price_last_shift: datetime | None = None
+        self.price_adaptive_cycle_start: datetime | None = None
+        self._price_store: Store[dict[str, Any]] = Store(hass, 1, price_storage_key(entry.entry_id))
+        self._last_price_checkpoint = time.monotonic()
         self.heat_curve_last_target: float | None = None
         self.heat_curve_last_written_target: float | None = None
         self.heat_curve_last_error: str | None = None
@@ -214,6 +247,152 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._heat_curve_store.async_save(self.heat_curve.as_dict())
         self.adaptive_learning = AdaptiveLearningModel.from_dict(await self._adaptive_store.async_load())
 
+    @property
+    def price_entity(self) -> str | None:
+        return self.config_entry.options.get(CONF_PRICE_ENTITY)
+
+    def _price_calibration(self) -> list:
+        return [
+            self.indoor_temperature_entity,
+            self.config_entry.options.get(CONF_EFFICIENCY_POWER_SENSOR),
+            self.config_entry.options.get(CONF_EFFICIENCY_FLOW),
+            self.config_entry.options.get(CONF_EFFICIENCY, False),
+        ]
+
+    async def async_load_price(self) -> None:
+        if not self.price_entity:
+            return
+        stored = await self._price_store.async_load()
+        if not isinstance(stored, dict):
+            return
+        try:
+            self.compressor_monitor = CompressorMonitor(**stored.get("compressor", {}))
+            if stored.get("calibration") == self._price_calibration():
+                self.price_model = ThermalModel(**stored.get("model", {}))
+                self.cop_map = CopMap(buckets=stored.get("cop_buckets", {}))
+            if stored.get("source") == self.price_entity and stored.get("calibration") == self._price_calibration():
+                self.price_cost = HeatingCost(**stored.get("cost", {}))
+            if stored.get("last_shift"):
+                self.price_last_shift = dt_util.parse_datetime(stored["last_shift"])
+            if stored.get("adaptive_cycle_start"):
+                self.price_adaptive_cycle_start = dt_util.parse_datetime(stored["adaptive_cycle_start"])
+        except (ValueError, TypeError):
+            self.price_model = ThermalModel()
+            self.price_cost = HeatingCost()
+            self.compressor_monitor = CompressorMonitor()
+            self.cop_map = CopMap()
+
+    def _price_storage_data(self) -> dict[str, Any]:
+        return {
+            "calibration": self._price_calibration(),
+            "source": self.price_entity,
+            "compressor": self.compressor_monitor.as_dict(),
+            "cop_buckets": self.cop_map.buckets,
+            "model": {key: getattr(self.price_model, key) for key in ("blocks", "cop_heat", "cop_power")},
+            "cost": {
+                key: getattr(self.price_cost, key)
+                for key in (
+                    "day",
+                    "month",
+                    "today",
+                    "monthly",
+                    "today_hours",
+                    "month_hours",
+                    "today_energy",
+                    "month_energy",
+                    "today_price_hours",
+                    "month_price_hours",
+                )
+            },
+            "last_shift": self.price_last_shift.isoformat() if self.price_last_shift else None,
+            "adaptive_cycle_start": self.price_adaptive_cycle_start.isoformat()
+            if self.price_adaptive_cycle_start
+            else None,
+        }
+
+    async def async_finish_price(self, _event: Event | None = None) -> None:
+        if self.price_entity:
+            await self._price_store.async_save(self._price_storage_data())
+
+    def _sample_price(self, data: dict[str, Any]) -> None:
+        if not self.price_entity:
+            return
+        now = dt_util.utcnow()
+        state = self.hass.states.get(self.price_entity)
+        self.price_slots = (
+            parse_prices(dict(state.attributes), state.attributes.get(ATTR_UNIT_OF_MEASUREMENT))
+            if state is not None and finite(state.state) is not None
+            else []
+        )
+        future = upcoming(self.price_slots, now)
+        current = future[0] if future else None
+        room = self._read_indoor_temperature()
+        outdoor = valid_temperature(data.get("ambient_temperature"))
+        frequency = finite(data.get("compressor_frequency"))
+        running = frequency > 0 if frequency is not None and frequency >= 0 else None
+        if running is None:
+            for bit in self.profile.bits:
+                if bit.key == "compressor_running" and isinstance(raw := data.get(bit.register), int):
+                    running = bit.decode(raw)
+                    break
+        self.compressor_monitor.observe(
+            now, dt_util.as_local(now).date().isoformat(), running, 2 * self._global_interval
+        )
+        heating = data.get("mode") == "heating" and data.get("operation_status") == "heating"
+        power = data.get("price_electrical_power") if heating else None
+        heat = data.get("estimated_heat_output") if heating else None
+        flow = valid_temperature(data.get("water_outlet_temperature"))
+        self.cop_map.observe(now, outdoor, flow, heat, power, running if heating else None, 2 * self._global_interval)
+        self.price_model.observe(now, room, outdoor, heat, power, 2 * self._global_interval)
+        self.price_cost.observe(now, dt_util.as_local(now), power, current, 2 * self._global_interval)
+        fit = self.price_model.fit()
+        cop = self.price_model.cop
+        capacity, loss = fit or (None, None)
+        periods = price_periods(self.price_slots, now, self.heat_curve.price_period_hours)
+        conditional_cop = self.cop_map.estimate(outdoor, flow)
+        monitor = self.compressor_monitor
+        self.price_values.update(
+            {
+                "price_current": current.price if current else None,
+                "price_estimated_cop": conditional_cop or cop,
+                "price_condition_cop": conditional_cop,
+                "price_cop_ready_buckets": self.cop_map.ready_buckets,
+                "price_cop_observation_hours": sum(values[2] for values in self.cop_map.buckets.values()),
+                "price_current_period": periods[0].price if periods else None,
+                "price_compressor_starts": monitor.starts,
+                "price_compressor_starts_today": monitor.starts_today,
+                "price_compressor_run_minutes": monitor.run_minutes,
+                "price_compressor_last_run_minutes": monitor.last_run_minutes,
+                "price_compressor_average_run_minutes": monitor.average_run_minutes,
+                "price_compressor_completed_runs": monitor.complete_runs,
+                "price_heat_cost": current.price / (conditional_cop or cop)
+                if current and (conditional_cop or cop)
+                else None,
+                "price_thermal_capacity": capacity,
+                "price_heat_loss_coefficient": loss,
+                "price_heat_loss": (
+                    loss * max(0, room - outdoor) if loss and room is not None and outdoor is not None else None
+                ),
+                "price_stored_heat": capacity
+                * max(0, min(room, self.heat_curve.price_room_max) - self.heat_curve.price_room_min)
+                if capacity and room is not None
+                else None,
+                "price_storage_capacity": capacity * (self.heat_curve.price_room_max - self.heat_curve.price_room_min)
+                if capacity
+                else None,
+                "price_observation_hours": len(self.price_model.blocks) * 2,
+                "price_cost_today": self.price_cost.today if self.price_cost.today_hours else None,
+                "price_cost_month": self.price_cost.monthly if self.price_cost.month_hours else None,
+                "price_timing_saving_today": self.price_cost.timing_saving_today,
+                "price_timing_saving_month": self.price_cost.timing_saving_month,
+                "price_cost_coverage_today": self.price_cost.today_hours,
+                "price_cost_coverage_month": self.price_cost.month_hours,
+            }
+        )
+        if time.monotonic() - self._last_price_checkpoint >= EFFICIENCY_CHECKPOINT_SECONDS:
+            self._last_price_checkpoint = time.monotonic()
+            self._price_store.async_delay_save(self._price_storage_data, 0)
+
     async def async_load_efficiency(self, tracker: EfficiencyTracker) -> None:
         """Restore the configured tracker before the first poll."""
         tracker.restore(await self._efficiency_store.async_load(), dt_util.now().date())
@@ -240,6 +419,7 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         circulating = circulating_water(data, self.profile.bits)
         heat_kw = heating_power_kw(data, tracker.flow_m3h, circulating)
         data["estimated_heat_output"] = heat_kw
+        data["price_electrical_power"] = power_kw
         advanced = tracker.sample(
             now,
             day=dt_util.now().date(),
@@ -297,6 +477,7 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Remove local control data and cancel any delayed learning save."""
         await self._heat_curve_store.async_remove()
         await self._adaptive_store.async_remove()
+        await self._price_store.async_remove()
 
     async def async_flush_adaptive_learning(self) -> None:
         """Persist the latest coalesced learning state before an entry reload."""
@@ -333,6 +514,11 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.efficiency is not None:
                 self.efficiency.invalidate()
             self.adaptive_learning.pause()
+            self.price_model.pause()
+            self.compressor_monitor.pause()
+            self.cop_map.pause()
+            self.price_ramp.reset()
+            self.price_cost.previous = None
             self.failed_poll_count += 1
             if (
                 self.failed_poll_count >= FAILURES_UNTIL_UNAVAILABLE
@@ -360,11 +546,25 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         data = {**(self.data or {}), **updates}
         if register_keys:
             self._sample_efficiency(data)
+            self._sample_price(data)
         await self.async_apply_heat_curve(data)
         return data
 
     async def async_apply_heat_curve(self, data: dict[str, Any]) -> None:
         """Apply the selected mode without making polling depend on an automatic write."""
+        self.price_decision = PriceDecision("inactive" if self.heat_curve.price_enabled else "disabled")
+        self.price_values.update(
+            {
+                "price_offset": 0.0,
+                "price_expected_saving": None,
+                "price_saving_per_kwh": None,
+                "price_comparison_period": None,
+                "price_baseline_cop": None,
+                "price_boosted_cop": None,
+                "price_comparison_cop": None,
+                "price_requested_offset": 0.0,
+            }
+        )
         selected_mode = self.heat_curve.mode
         ambient = valid_temperature(data.get("ambient_temperature"))
         self.heat_curve_last_target = None
@@ -375,6 +575,7 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.heat_curve_learning_phase = "paused"
 
         if selected_mode is HeatCurveMode.MANUAL:
+            self.price_ramp.reset()
             self._set_heat_curve_status(
                 "manual",
                 effective_mode=HeatCurveMode.MANUAL.value,
@@ -383,6 +584,7 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return
         if not self.control_enabled or not self.heating_enabled:
+            self.price_ramp.reset()
             self._set_heat_curve_status(
                 "suspended",
                 reason="heating_control_disabled",
@@ -391,6 +593,7 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         power = data.get("power_state") or data.get("power")
         if power != "on":
+            self.price_ramp.reset()
             self._set_heat_curve_status(
                 "suspended",
                 reason="heat_pump_off",
@@ -398,6 +601,7 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return
         if data.get("mode") != "heating":
+            self.price_ramp.reset()
             self._set_heat_curve_status(
                 "suspended",
                 reason="heating_inactive",
@@ -495,10 +699,86 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return
 
+        if self.price_entity and self.heat_curve.price_enabled:
+            if selected_mode is HeatCurveMode.AMBIENT and self.weather_entity:
+                await self._async_refresh_forecast()
+                if self.heat_curve != calculation_settings:
+                    return
+            now = dt_util.utcnow()
+            if selected_mode is HeatCurveMode.ADAPTIVE and self.price_adaptive_cycle_start is None:
+                # An existing learned curve may start shifting immediately.
+                self.price_adaptive_cycle_start = now - timedelta(
+                    hours=ADAPTIVE_WINDOW_HOURS if self.adaptive_learning.learning_updates else 0
+                )
+            if self.efficiency is None:
+                self.price_decision = PriceDecision("missing_efficiency_configuration")
+            elif (
+                selected_mode is HeatCurveMode.ADAPTIVE
+                and self.price_adaptive_cycle_start is not None
+                and adaptive_observation_window(now, self.price_adaptive_cycle_start)
+            ):
+                self.price_decision = PriceDecision("adaptive_observation")
+            elif data.get("operation_status") == "heating":
+                self.price_decision = decide(
+                    prices=self.price_slots,
+                    now=dt_util.utcnow(),
+                    room=self.heat_curve_indoor_temperature,
+                    outdoor=ambient,
+                    model=self.price_model,
+                    settings=self.heat_curve,
+                    forecast=self._forecast_points,
+                    cop_map=self.cop_map,
+                    base_flow=calculation.target,
+                )
+            self.price_values.update(
+                {
+                    "price_requested_offset": self.price_decision.offset,
+                    "price_baseline_cop": self.price_decision.baseline_cop,
+                    "price_boosted_cop": self.price_decision.boosted_cop,
+                    "price_comparison_cop": self.price_decision.comparison_cop,
+                }
+            )
+            self.price_decision = self.price_ramp.apply(
+                self.price_decision,
+                now,
+                self.heat_curve,
+                running=self.compressor_monitor.running,
+                run_minutes=self.compressor_monitor.run_minutes,
+                target_step=definition.step or 0.5,
+                room=self.heat_curve_indoor_temperature,
+                comfort_margin=COMFORT_MARGIN,
+                recent_short_run=self.compressor_monitor.recent_short_run(
+                    now, self.heat_curve.price_min_run_minutes, self.heat_curve.price_direction_hold_minutes
+                ),
+            )
+            self.price_values["price_comparison_period"] = self.price_decision.comparison_price
+            if self.price_decision.offset:
+                adjusted = apply_price_offset(calculation, self.price_decision.offset, definition.step or 0.5)
+                offset = adjusted.target - calculation.target
+                if offset:
+                    self.price_ramp.offset = offset
+                    self.price_last_shift = dt_util.utcnow()
+                    self.price_values.update(
+                        {
+                            "price_offset": offset,
+                            "price_expected_saving": self.price_decision.saving_percent,
+                            "price_saving_per_kwh": self.price_decision.saving_per_kwh,
+                        }
+                    )
+                    calculation = adjusted
+                else:
+                    self.price_ramp.reset()
+                    self.price_decision = PriceDecision("target_limit")
+        else:
+            self.price_ramp.reset()
         if selected_mode is HeatCurveMode.ADAPTIVE:
             current_target = valid_temperature(data.get(self.profile.heat_target_key))
             if (
                 forecast_available
+                and (
+                    self.price_last_shift is None
+                    or dt_util.utcnow() - self.price_last_shift > timedelta(hours=ADAPTIVE_SETTLE_HOURS)
+                )
                 and indoor_available
                 and indoor_temperature is not None
                 and current_target is not None
@@ -592,6 +872,12 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.adaptive_learning.pause()
                 self.heat_curve_learning_phase = "paused"
                 self.heat_curve_status = "write_error"
+                if self.price_decision.offset:
+                    self.price_decision = PriceDecision("write_error")
+                    self.price_ramp.reset()
+                    self.price_values.update(
+                        {"price_offset": None, "price_expected_saving": None, "price_saving_per_kwh": None}
+                    )
                 self.heat_curve_status_details.update(
                     {
                         "reason": "write_failed",
@@ -701,6 +987,8 @@ class KaisaiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         target_limit: str | None = None,
     ) -> None:
         """Update the human- and machine-readable controller status."""
+        if status in ("manual", "suspended", "write_error"):
+            self.price_ramp.reset()
         if status in ("manual", "suspended", "fallback", "write_error"):
             self.adaptive_learning.pause()
             self.heat_curve_learning_phase = "paused"

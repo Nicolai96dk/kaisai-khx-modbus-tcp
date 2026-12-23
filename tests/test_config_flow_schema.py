@@ -23,9 +23,7 @@ from custom_components.kaisai_khx.models import (
 
 def test_first_setup_form_serializes() -> None:
     """The first setup form must be accepted by Home Assistant's HTTP API."""
-    serialized = voluptuous_serialize.convert(
-        connection_schema(), custom_serializer=cv.custom_serializer
-    )
+    serialized = voluptuous_serialize.convert(connection_schema(), custom_serializer=cv.custom_serializer)
 
     assert [field["name"] for field in serialized] == ["host", "port", "unit_id", "name"]
     assert serialized[1]["selector"]["number"]["step"] == 1
@@ -51,9 +49,7 @@ def test_efficiency_form_accepts_external_sensor_and_fractional_flow() -> None:
     """The same form can be rendered by the setup flow and options flow."""
     schema = efficiency_schema(KHX_09_PROFILE_ID)
     serialized = voluptuous_serialize.convert(schema, custom_serializer=cv.custom_serializer)
-    assert serialized[0]["selector"]["entity"]["filter"] == [
-        {"domain": ["sensor"], "unit_of_measurement": ["W", "kW"]}
-    ]
+    assert serialized[0]["selector"]["entity"]["filter"] == [{"domain": ["sensor"], "unit_of_measurement": ["W", "kW"]}]
     assert serialized[1]["selector"]["number"]["unit_of_measurement"] == "m³/h"
     values = {"efficiency_power_sensor": "sensor.meter_power", "efficiency_flow_m3h": 0.78}
     assert schema(values) == values
@@ -79,9 +75,7 @@ def test_efficiency_form_keeps_saved_flow() -> None:
 
 
 def test_efficiency_form_requires_manual_flow_without_model_reference() -> None:
-    fields = voluptuous_serialize.convert(
-        efficiency_schema(GENERIC_PROFILE_ID), custom_serializer=cv.custom_serializer
-    )
+    fields = voluptuous_serialize.convert(efficiency_schema(GENERIC_PROFILE_ID), custom_serializer=cv.custom_serializer)
 
     assert "default" not in fields[1]
 
@@ -107,6 +101,25 @@ def test_post_setup_advanced_form_tracks_dhw_feature() -> None:
         "current_temperature_register",
         "weather_entity",
         "indoor_temperature_entity",
+        "price_entity",
     ]
     assert without_dhw[2]["selector"]["entity"]["domain"] == ["weather"]
     assert without_dhw[3]["selector"]["entity"]["domain"] == ["sensor"]
+
+
+def test_price_entity_is_optional_reconfigurable_and_clearable():
+    from custom_components.kaisai_khx.config_flow import _update_advanced_options
+
+    entity = "sensor.energi_data_service"
+    fields = voluptuous_serialize.convert(
+        advanced_schema({"price_entity": entity}, dhw_enabled=False),
+        custom_serializer=cv.custom_serializer,
+    )
+    price = next(field for field in fields if field["name"] == "price_entity")
+    assert price["default"] == entity
+    assert price["selector"]["entity"]["filter"][0]["integration"] == "energidataservice"
+    options = {"price_entity": entity}
+    _update_advanced_options(options, {"price_entity": "sensor.other_eds"})
+    assert options["price_entity"] == "sensor.other_eds"
+    _update_advanced_options(options, {})
+    assert "price_entity" not in options
